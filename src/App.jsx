@@ -26,7 +26,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { MapContainer, TileLayer, Marker, Popup, Polyline, Circle, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
-import { Radio, PlayCircle, PauseCircle, Camera, MapIcon, Globe, Building2, Crosshair, Wifi, Battery, Package, Zap, Navigation, Square, Play } from 'lucide-react';
+import { Radio, PlayCircle, PauseCircle, Camera, MapIcon, Globe, Building2, Crosshair, Wifi, Battery, Package, Zap, Navigation, Square, Play, Settings } from 'lucide-react';
 import MapView from './components/MapView';
 import Scene3D from './components/Scene3D';
 import Drone3DMiniView from './components/Drone3DMiniView';
@@ -159,6 +159,7 @@ function App() {
   const shapeModeRef = useRef('standard');
   const altitudeIntervalRef = useRef(null);
   const moveToPositionRef = useRef(null);
+  const handleShapeChangeRef = useRef(null);
 
   // NEW: Indoor/Outdoor and 3D View States
   const [isIndoor, setIsIndoor] = useState(false);
