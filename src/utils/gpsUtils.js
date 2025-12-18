@@ -1,17 +1,44 @@
 // GPS and Terrain Utilities
 
+import { OUTDOOR_BOUNDS, MAP_SIZE } from './coordinateUtils';
+
+const METERS_PER_DEGREE_LAT = 111320;
+
 // Convert pixel position to GPS coordinates
-export function pixelToGPS(pixelX, pixelY, baseGPS, scale = 0.0001) {
-  // Scale: approximately 0.0001 degrees = 11.1 meters
-  const lat = baseGPS.lat + (90 - pixelY) * scale;
-  const lon = baseGPS.lon + (pixelX - 50) * scale;
-  return { lat, lon };
+export function pixelToGPS(pixelX, pixelY, baseGPS) {
+  // Map center (50, 50) corresponds to baseGPS
+  const centerX = MAP_SIZE / 2;
+  const centerY = MAP_SIZE / 2;
+  
+  // Calculate distance from center in meters
+  // X axis: pixelX increases East
+  // Y axis: pixelY increases South (screen coordinates) -> North is negative Y relative to center
+  const xMeters = (pixelX - centerX) * (OUTDOOR_BOUNDS.width / MAP_SIZE);
+  const yMeters = (centerY - pixelY) * (OUTDOOR_BOUNDS.depth / MAP_SIZE); // Positive Y meters = North
+  
+  const latOffset = yMeters / METERS_PER_DEGREE_LAT;
+  const lonOffset = xMeters / (METERS_PER_DEGREE_LAT * Math.cos(baseGPS.lat * Math.PI / 180));
+  
+  return {
+    lat: baseGPS.lat + latOffset,
+    lon: baseGPS.lon + lonOffset
+  };
 }
 
 // Convert GPS coordinates to pixel position
-export function gpsToPixel(gps, baseGPS, scale = 0.0001) {
-  const pixelX = 50 + (gps.lon - baseGPS.lon) / scale;
-  const pixelY = 90 - (gps.lat - baseGPS.lat) / scale;
+export function gpsToPixel(gps, baseGPS) {
+  const latDiff = gps.lat - baseGPS.lat;
+  const lonDiff = gps.lon - baseGPS.lon;
+  
+  const yMeters = latDiff * METERS_PER_DEGREE_LAT;
+  const xMeters = lonDiff * (METERS_PER_DEGREE_LAT * Math.cos(baseGPS.lat * Math.PI / 180));
+  
+  const centerX = MAP_SIZE / 2;
+  const centerY = MAP_SIZE / 2;
+  
+  const pixelX = centerX + (xMeters / (OUTDOOR_BOUNDS.width / MAP_SIZE));
+  const pixelY = centerY - (yMeters / (OUTDOOR_BOUNDS.depth / MAP_SIZE));
+  
   return { x: pixelX, y: pixelY };
 }
 

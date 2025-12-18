@@ -386,8 +386,6 @@ export function sceneToMapCoords(scenePos, context) {
 
 // Calculate real-world distance in meters between two map positions
 export function mapDistanceToMeters(pos1, pos2, context) {
-  const { isIndoor, indoorBounds } = context;
-  
   // Convert both positions to 3D coordinates
   const scene1 = mapToSceneCoords(pos1, context);
   const scene2 = mapToSceneCoords(pos2, context);

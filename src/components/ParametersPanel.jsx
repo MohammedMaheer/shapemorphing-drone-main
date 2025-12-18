@@ -1,4 +1,5 @@
 import { Sliders } from 'lucide-react';
+import DashboardCard from './DashboardCard';
 
 export default function ParametersPanel({ parameters, onParameterChange, presets, onPresetSelect }) {
   const handleChange = (param, value) => {
@@ -6,11 +7,7 @@ export default function ParametersPanel({ parameters, onParameterChange, presets
   };
 
   return (
-    <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-2xl p-6 shadow-2xl">
-      <h2 className="text-xl font-bold text-white mb-4 flex items-center gap-2">
-        <Sliders className="text-purple-400" />
-        Flight Parameters
-      </h2>
+    <DashboardCard title="Flight Parameters" icon={Sliders} className="p-3 sm:p-6">
 
       {/* Presets */}
       <div className="mb-6">
@@ -173,6 +170,6 @@ export default function ParametersPanel({ parameters, onParameterChange, presets
           💡 Adjust parameters in real-time to see their effects on flight performance, battery consumption, and control responsiveness.
         </p>
       </div>
-    </div>
+    </DashboardCard>
   );
 }

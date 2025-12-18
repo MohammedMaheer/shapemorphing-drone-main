@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { MapContainer, TileLayer, Marker, Polyline, Circle, Popup, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Polyline, Circle, Popup, useMap, useMapEvents } from 'react-leaflet';
 import { Icon } from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 
@@ -31,6 +31,16 @@ function MapUpdater({ center, zoomLevel }) {
   return null;
 }
 
+// Component to handle map clicks
+function MapClickHandler({ onClick }) {
+  useMapEvents({
+    click: (e) => {
+      onClick(e.latlng);
+    },
+  });
+  return null;
+}
+
 export default function MapView({ 
   dronePosition, 
   basePosition, 
@@ -40,7 +50,9 @@ export default function MapView({
   flying,
   altitude,
   mapType = 'satellite',
-  centerOn = null // Can be 'base', 'drone', etc.
+  centerOn = null, // Can be 'base', 'drone', etc.
+  onMapClick = null,
+  waypoints = []
 }) {
   // Map type URLs
   const mapLayers = {
@@ -66,6 +78,7 @@ export default function MapView({
       zoomControl={true}
     >
       <MapUpdater center={centerOn ? mapCenter : null} zoomLevel={centerOn ? zoomLevel : null} />
+      {onMapClick && <MapClickHandler onClick={onMapClick} />}
       <TileLayer
         url={mapLayers[mapType]}
         attribution={mapType === 'satellite' 
@@ -127,6 +140,17 @@ export default function MapView({
           pathOptions={{ color: '#3b82f6', weight: 2, opacity: 0.7 }}
         />
       )}
+
+      {/* User Waypoints */}
+      {waypoints.map((wp) => (
+        <Marker key={wp.id} position={[wp.lat, wp.lon]}>
+          <Popup>
+            <strong>📍 {wp.label}</strong><br/>
+            Lat: {wp.lat.toFixed(6)}<br/>
+            Lon: {wp.lon.toFixed(6)}
+          </Popup>
+        </Marker>
+      ))}
     </MapContainer>
   );
 }

@@ -12,7 +12,7 @@ export default function WaypointsPanel({
 	const showRemove = typeof onRemove === 'function';
 
 	return (
-		<div className="bg-black/30 border border-purple-500/30 rounded-2xl p-4 text-white space-y-3">
+		<div className="bg-black/30 border border-purple-500/30 rounded-xl p-3 sm:p-4 text-white space-y-3">
 			<div className="flex items-center justify-between">
 				<div className="flex items-center gap-2">
 					<MapPin size={16} className="text-purple-300" />

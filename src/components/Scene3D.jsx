@@ -24,6 +24,7 @@ function IndoorRoom({ bounds, packageGrabbed, graspMode, position3D }) {
           side={THREE.FrontSide}
         />
       </mesh>
+      <Grid position={[0, 0.01, 0]} args={[width, depth]} cellSize={0.5} cellThickness={0.5} sectionSize={2} sectionThickness={1} fadeDistance={20} sectionColor="#9ca3af" cellColor="#d1d5db" />
 
       {/* Walls */}
       {/* Back Wall */}
@@ -160,11 +161,16 @@ function IndoorRoom({ bounds, packageGrabbed, graspMode, position3D }) {
 function OutdoorTerrain({ packageGrabbed, graspMode, position3D }) {
   return (
     <group>
-      {/* Ground Plane */}
+      <Sky sunPosition={[100, 20, 100]} turbidity={0.5} rayleigh={0.5} />
+      <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
+      <Cloud opacity={0.5} speed={0.4} width={10} depth={1.5} segments={20} position={[0, 20, -10]} />
+      
+      {/* Ground Plane with Grid */}
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.1, 0]} receiveShadow>
-        <planeGeometry args={[50, 50]} />
+        <planeGeometry args={[200, 200]} />
         <meshStandardMaterial color="#10b981" roughness={0.9} />
       </mesh>
+      <Grid position={[0, 0.01, 0]} args={[200, 200]} cellSize={1} cellThickness={0.5} sectionSize={5} sectionThickness={1} fadeDistance={50} sectionColor="#065f46" cellColor="#34d399" infiniteGrid />
 
       {/* Buildings */}
       {/* Building 1 */}

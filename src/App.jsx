@@ -23,16 +23,19 @@
 */
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, Polyline, Circle, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, Polyline, Circle } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
-import { Radio, PlayCircle, PauseCircle, Camera, MapIcon, Globe, Building2, Crosshair, Wifi, Battery, Package, Zap, Navigation, Square, Play, Settings } from 'lucide-react';
+import { Radio, PlayCircle, PauseCircle, Camera, MapIcon, Globe, Building2, Crosshair, Wifi, Battery, Package, Zap, Navigation, Square, Play, Settings, Link2, Link2Off, AlertTriangle, Plane } from 'lucide-react';
 import MapView from './components/MapView';
+import RealDronePanel from './components/RealDronePanel';
 import Scene3D from './components/Scene3D';
 import Drone3DMiniView from './components/Drone3DMiniView';
 import ParametersPanel from './components/ParametersPanel';
 import WaypointsPanel from './components/WaypointsPanel';
-import { pixelToGPS, gpsToPixel, calculateGPSDistance, getTerrainElevation } from './utils/gpsUtils';
+import DashboardCard from './components/DashboardCard';
+import { pixelToGPS, getTerrainElevation, gpsToPixel } from './utils/gpsUtils';
+import { useDroneConnection } from './hooks/useDroneConnection';
 import { PRESET_LOCATIONS, getCurrentLocation } from './utils/gpsUtils';
 import { INDOOR_BOUNDS, getEnvironmentPhysics, checkIndoorBounds, constrainToIndoorBounds, mapToSceneCoords, sceneToMapCoords, mapDistanceToMeters } from './utils/environmentUtils';
 
@@ -103,6 +106,7 @@ function App() {
   const [missionLog, setMissionLog] = useState([]);
   const [baseLocation, setBaseLocation] = useState(null);
   const [mapCenterOn, setMapCenterOn] = useState(null);
+  const [waypoints, setWaypoints] = useState([]);
 
   // Telemetry state
   const [velocity, setVelocity] = useState({ x: 0, y: 0 });
@@ -169,14 +173,50 @@ function App() {
   const [useCurrentLocation, setUseCurrentLocation] = useState(false);
   const [mapType, setMapType] = useState('satellite');
 
+  // Main app tab state (Simulation vs Real Drone)
+  const [mainTab, setMainTab] = useState('simulation'); // 'simulation' or 'realDrone'
+
+  // Real Drone Connection Hook
+  const {
+    connectionState,
+    isConnected: droneConnected,
+    isSimulation: droneIsSimulation,
+    statusMessage: droneStatus,
+    errorMessage: droneError,
+    telemetry: droneTelemetry,
+    navState,
+    missionProgress,
+    connect: connectDrone,
+    disconnect: disconnectDrone,
+    enableSimulation: enableDroneSimulation,
+    arm: armDrone,
+    disarm: disarmDrone,
+    takeoff: droneTakeoff,
+    land: droneLand,
+    returnToLaunch,
+    goToPosition: droneGoTo,
+    setVelocity: droneSetVelocity,
+    controlGripper: droneGripper,
+    startDeliveryMission,
+    pauseMission,
+    resumeMission,
+    abortMission,
+    emergencyStop
+  } = useDroneConnection();
+
   // Flight mode indicator - computed from current state
   const flightMode = useMemo(() => {
+    if (mainTab === 'realDrone') {
+      if (!droneConnected) return 'DISCONNECTED';
+      if (droneTelemetry?.mode) return droneTelemetry.mode;
+      return connectionState || 'UNKNOWN';
+    }
     if (!armed) return 'STANDBY';
     if (!flying) return 'ARMED';
     if (autoSimulation) return 'AUTO';
     if (graspMode) return 'GRASP';
     return 'MANUAL';
-  }, [armed, flying, autoSimulation, graspMode]);
+  }, [armed, flying, autoSimulation, graspMode, mainTab, droneConnected, droneTelemetry, connectionState]);
 
   // Environment-specific state snapshots to prevent cross-environment conflicts
   const indoorStateRef = useRef({
@@ -665,12 +705,13 @@ function App() {
 
   const quickWaypoints = useMemo(() => (
     [
-      { id: 'base', label: 'Base Station', x: 10, y: 90 },
-      { id: 'package', label: 'Pickup', x: packagePosition.x, y: packagePosition.y },
-      { id: 'target', label: 'Delivery Target', x: targetPosition.x, y: targetPosition.y },
-      { id: 'drone', label: 'Current Position', x: dronePosition.x, y: dronePosition.y }
+      { id: 'base', label: 'Base Station', x: 10, y: 90, lat: baseGPS.lat, lon: baseGPS.lon },
+      { id: 'package', label: 'Pickup', x: packagePosition.x, y: packagePosition.y, lat: packageGPS.lat, lon: packageGPS.lon },
+      { id: 'target', label: 'Delivery Target', x: targetPosition.x, y: targetPosition.y, lat: targetGPS.lat, lon: targetGPS.lon },
+      { id: 'drone', label: 'Current Position', x: dronePosition.x, y: dronePosition.y, lat: droneGPS.lat, lon: droneGPS.lon },
+      ...waypoints
     ]
-  ), [dronePosition, packagePosition, targetPosition]);
+  ), [dronePosition, packagePosition, targetPosition, baseGPS, packageGPS, targetGPS, droneGPS, waypoints]);
 
   // Advanced Physics simulation - runs continuously when flying
   // IMPORTANT: Only affects the CURRENT active environment (isIndoor state)
@@ -908,22 +949,26 @@ function App() {
       setPowerConsumption(voltageDropUnderLoad > 0 ? batteryVoltage * totalCurrent : 0);
       
       // Battery drain - using adjustable battery capacity and environment multiplier
-      const capacityScale = parameters.batteryCapacity / 5000; // Scale relative to default 5000mAh
-      const drainRate = (totalCurrent / 36000) / capacityScale * envPhysics.batteryDrainMultiplier; // Apply environment drain
+      // Calculate battery drain with environmental factors
+      const capacityScale = parameters.batteryCapacity / 5000; // Normalize to 5000mAh
+      const payloadFactor = packageGrabbed ? 1.3 : 1.0; // 30% more drain with payload
+      const windFactor = isIndoor ? 1.0 : (1.0 + windSpeed * 0.02); // Wind resistance
+      const drainRate = (totalCurrent / 36000) / capacityScale * envPhysics.batteryDrainMultiplier * payloadFactor * windFactor;
+      
       setBattery(prev => {
         const newBattery = Math.max(prev - drainRate, 0);
         
-        // Battery warnings
+        // Battery warnings & Failsafes
         if (newBattery <= 20 && prev > 20) {
-          addLog('⚠️ LOW BATTERY: 20% remaining!');
+          addLog('⚠️ LOW BATTERY: 20% remaining! Return to Home advised.');
           setFailsafeStatus('LOW_BATTERY');
         }
         if (newBattery <= 10 && prev > 10) {
-          addLog('🚨 CRITICAL BATTERY: 10% - Return to base!');
+          addLog('🚨 CRITICAL BATTERY: 10% - Initiating Emergency Landing!');
           setFailsafeStatus('CRITICAL_BATTERY');
         }
         if (newBattery <= 5 && prev > 5) {
-          addLog('🚨 EMERGENCY: Auto-landing initiated!');
+          addLog('🚨 EMERGENCY: Power failure imminent!');
           setFailsafeStatus('EMERGENCY_LAND');
           // Auto-land
           setThrottle(0);
@@ -1038,379 +1083,31 @@ function App() {
           { isIndoor: true, indoorBounds }
         );
         
-        // Delivery target at [0, 0, -depth/3] in 3D space (Scene3D.jsx line 127)
+        // Delivery target at [0, 0, -depth/3] in 3D space
         const targetZ = -indoorBounds.depth / 3;  // 3D Z position (negative = back)
         deliveryPos = sceneToMapCoords(
           { x: 0, z: targetZ },
           { isIndoor: true, indoorBounds }
         );
-        
-        // Log calculated positions for debugging
-        addLog(`📍 Room: ${indoorBounds.name}`);
-        addLog(`📦 Pickup: (${pickupPos.x}, ${pickupPos.y}) | Delivery: (${deliveryPos.x}, ${deliveryPos.y})`);
+
+        setPackagePosition(pickupPos);
+        setTargetPosition(deliveryPos);
       } else {
-        pickupPos = packagePosition;
-        deliveryPos = targetPosition;
-      }
-      const homePos = { x: 10, y: 90 };
-      
-      // Indoor uses gentler throttle changes
-      const climbThrottle = isIndoor ? 58 : 65;
-      const cruiseThrottle = isIndoor ? 52 : 55;
-      const descendThrottle = isIndoor ? 45 : 40;
-      const landThrottle = isIndoor ? 42 : 35;
-      
-      switch(simulationStep) {
-        case 0:
-          addLog('🚁 Initializing flight systems...');
-          setShapeMode('standard');
-          setTimeout(() => setSimulationStep(1), 1500);
-          break;
-        case 1:
-          addLog('⚡ Arming motors...');
-          setArmed(true);
-          setTimeout(() => setSimulationStep(2), 1500);
-          break;
-        case 2: {
-          // Calculate safe cruise altitude based on environment
-          // Use 50-60% of max altitude for safety, with room-specific limits
-          const cruiseAlt = isIndoor ? Math.min(envPhysics.maxAltitude * 0.55, envPhysics.maxAltitude - 0.5) : 50;
-          addLog(`🚀 Taking off to ${isIndoor ? 'safe' : 'cruise'} altitude (${cruiseAlt.toFixed(1)}m)...`);
-          setFlying(true);
-          setThrottle(climbThrottle);
-          
-          // Clear any existing altitude control
-          if (altitudeIntervalRef.current) {
-            clearInterval(altitudeIntervalRef.current);
-            altitudeIntervalRef.current = null;
-          }
-          
-          // ACTIVELY climb to target altitude using interval
-          altitudeIntervalRef.current = setInterval(() => {
-            setAltitude(prev => {
-              const newAlt = prev + 0.08; // Climb at ~8cm per 100ms = 0.8m/s
-              console.log(`Climb: ${prev.toFixed(2)}m -> ${newAlt.toFixed(2)}m (target: ${cruiseAlt.toFixed(2)}m)`);
-              
-              if (newAlt >= cruiseAlt) {
-                if (altitudeIntervalRef.current) {
-                  clearInterval(altitudeIntervalRef.current);
-                  altitudeIntervalRef.current = null;
-                }
-                setThrottle(cruiseThrottle); // Switch to cruise throttle
-                addLog(`✅ Reached cruise altitude: ${cruiseAlt.toFixed(1)}m`);
-                return cruiseAlt;
-              }
-              return newAlt;
-            });
-          }, 100);
-          
-          // Dynamic timing: small rooms climb faster (less distance)
-          const climbTime = isIndoor ? Math.max(2000, cruiseAlt * 1000) : 2500;
-          setTimeout(() => {
-            if (altitudeIntervalRef.current) {
-              clearInterval(altitudeIntervalRef.current);
-              altitudeIntervalRef.current = null;
-            }
-            setSimulationStep(3);
-          }, climbTime);
-          break;
-        }
-        case 3:
-          addLog('🎯 Flying to package location...');
-          setThrottle(cruiseThrottle);
-          // Wait for movement to complete before proceeding
-          moveToPosition(pickupPos, () => {
-            addLog('✅ Reached package location');
-            setSimulationStep(4);
-          });
-          break;
-        case 4:
-          addLog('📍 Hovering above package...');
-          setThrottle(50); // Hover
-          setVelocity({ x: 0, y: 0 }); // Stop horizontal movement
-          setTimeout(() => setSimulationStep(5), 1000);
-          break;
-        case 5:
-          addLog('🔄 Morphing to wide-grasp configuration for pickup...');
-          handleShapeChange('wide-grasp'); // Better for grasping
-          setTimeout(() => setSimulationStep(6), 2500);
-          break;
-        case 6: {
-          // Descend to package height - shelf is at 0.62m for all indoor sizes, 0.15m outdoor
-          const pickupHeight = isIndoor ? 0.75 : 0.25;  // Hover slightly above shelf
-          addLog(`⬇️ Descending to pickup height (${pickupHeight}m)...`);
-          setThrottle(descendThrottle);
-          
-          // Clear any existing altitude control
-          if (altitudeIntervalRef.current) {
-            clearInterval(altitudeIntervalRef.current);
-            altitudeIntervalRef.current = null;
-          }
-          
-          // ACTIVELY descend to target altitude
-          altitudeIntervalRef.current = setInterval(() => {
-            setAltitude(prev => {
-              const diff = pickupHeight - prev;
-              if (Math.abs(diff) < 0.05) {
-                if (altitudeIntervalRef.current) {
-                  clearInterval(altitudeIntervalRef.current);
-                  altitudeIntervalRef.current = null;
-                }
-                setThrottle(50); // Stabilize
-                return pickupHeight;
-              }
-              return prev + diff * 0.15; // Smooth descent
-            });
-          }, 100);
-          
-          // Use dynamic timing based on altitude difference
-          const descentTime = Math.max(1500, Math.abs(altitude - pickupHeight) * 800);
-          setTimeout(() => {
-            if (altitudeIntervalRef.current) {
-              clearInterval(altitudeIntervalRef.current);
-              altitudeIntervalRef.current = null;
-            }
-            setSimulationStep(7);
-          }, descentTime);
-          break;
-        }
-        case 7:
-          addLog('📦 Engaging grasp mode and securing package...');
-          setThrottle(50); // Stabilize
-          setVelocity({ x: 0, y: 0 }); // Ensure no drift
-          
-          // Wait for stabilization, then grasp
-          setTimeout(() => {
-            // Verify we're at the right position and altitude
-            const distToPickup = calculateDistance(dronePosition, pickupPos);
-            const atCorrectAlt = Math.abs(altitude - 0.75) < 0.3;
-            
-            if (distToPickup < 2 && atCorrectAlt) {
-              setGraspMode(true);
-              setPackageGrabbed(true);
-              setDeliveryStatus('grasped');
-              addLog('✅ Package secured successfully!');
-            } else {
-              addLog('⚠️ Repositioning for grasp...');
-              // Retry positioning
-              moveToPosition(pickupPos, () => {
-                setGraspMode(true);
-                setPackageGrabbed(true);
-                setDeliveryStatus('grasped');
-              });
-            }
-          }, 800);
-          setTimeout(() => setSimulationStep(8), 3000); // Give time for grasp animation
-          break;
-        case 8: {
-          addLog('⬆️ Ascending with package to cruise altitude...');
-          setThrottle(climbThrottle);
-          
-          // Clear any existing altitude control
-          if (altitudeIntervalRef.current) {
-            clearInterval(altitudeIntervalRef.current);
-            altitudeIntervalRef.current = null;
-          }
-          
-          // ACTIVELY ascend back to cruise altitude
-          const targetCruiseAlt = isIndoor ? Math.min(envPhysics.maxAltitude * 0.55, envPhysics.maxAltitude - 0.5) : 50;
-          altitudeIntervalRef.current = setInterval(() => {
-            setAltitude(prev => {
-              const diff = targetCruiseAlt - prev;
-              if (Math.abs(diff) < 0.05) {
-                if (altitudeIntervalRef.current) {
-                  clearInterval(altitudeIntervalRef.current);
-                  altitudeIntervalRef.current = null;
-                }
-                setThrottle(cruiseThrottle);
-                return targetCruiseAlt;
-              }
-              return prev + diff * 0.12; // Climb smoothly
-            });
-          }, 100);
-          
-          // Dynamic ascent timing based on altitude gain needed
-          const ascentTime = isIndoor ? Math.max(2000, (targetCruiseAlt - altitude) * 1000) : 2500;
-          setTimeout(() => {
-            if (altitudeIntervalRef.current) {
-              clearInterval(altitudeIntervalRef.current);
-              altitudeIntervalRef.current = null;
-            }
-            setSimulationStep(9);
-          }, ascentTime);
-          break;
-        }
-        case 9:
-          addLog('🔄 Morphing to compact configuration for efficient flight...');
-          handleShapeChange('compact');
-          setTimeout(() => setSimulationStep(10), 2500);
-          break;
-        case 10:
-          addLog('✈️ Flying to delivery location...');
-          setThrottle(cruiseThrottle);
-          // Wait for movement to complete before proceeding
-          moveToPosition(deliveryPos, () => {
-            addLog('✅ Reached delivery location');
-            setSimulationStep(11);
-          });
-          break;
-        case 11:
-          addLog('📍 Hovering above delivery point...');
-          setThrottle(50); // Hover
-          setVelocity({ x: 0, y: 0 }); // Stop horizontal movement
-          setTimeout(() => setSimulationStep(12), 1000);
-          break;
-        case 12:
-          addLog('🔄 Morphing to precision placement configuration...');
-          handleShapeChange('precision'); // Precision mode for accurate delivery
-          setTimeout(() => setSimulationStep(13), 2500);
-          break;
-        case 13: {
-          // Descend to delivery height (ground level ~0.1m for all environments)
-          const deliveryHeight = 0.15;
-          addLog(`⬇️ Descending to delivery height (${deliveryHeight}m)...`);
-          setThrottle(descendThrottle);
-          
-          // Clear any existing altitude control
-          if (altitudeIntervalRef.current) {
-            clearInterval(altitudeIntervalRef.current);
-            altitudeIntervalRef.current = null;
-          }
-          
-          // ACTIVELY descend to delivery altitude
-          altitudeIntervalRef.current = setInterval(() => {
-            setAltitude(prev => {
-              const diff = deliveryHeight - prev;
-              if (Math.abs(diff) < 0.05) {
-                if (altitudeIntervalRef.current) {
-                  clearInterval(altitudeIntervalRef.current);
-                  altitudeIntervalRef.current = null;
-                }
-                setThrottle(50);
-                return deliveryHeight;
-              }
-              return prev + diff * 0.15; // Descend smoothly
-            });
-          }, 100);
-          
-          // Dynamic timing based on current altitude
-          const deliveryDescentTime = Math.max(1500, Math.abs(altitude - deliveryHeight) * 800);
-          setTimeout(() => {
-            if (altitudeIntervalRef.current) {
-              clearInterval(altitudeIntervalRef.current);
-              altitudeIntervalRef.current = null;
-            }
-            setSimulationStep(14);
-          }, deliveryDescentTime);
-          break;
-        }
-        case 14:
-          addLog('📤 Releasing package at delivery point...');
-          setThrottle(50); // Stabilize
-          setVelocity({ x: 0, y: 0 }); // Ensure no drift
-          
-          // Wait for stabilization, then release
-          setTimeout(() => {
-            // Verify we're at the correct position and altitude
-            const distToDelivery = calculateDistance(dronePosition, deliveryPos);
-            const atGroundLevel = altitude < 0.3;
-            
-            if (distToDelivery < 2 && atGroundLevel) {
-              setGraspMode(false);
-              setPackageGrabbed(false);
-              setDeliveryStatus('delivered');
-              addLog('✅ Package delivered successfully!');
-            } else {
-              addLog('⚠️ Repositioning for delivery...');
-              // Retry positioning
-              moveToPosition(deliveryPos, () => {
-                setGraspMode(false);
-                setPackageGrabbed(false);
-                setDeliveryStatus('delivered');
-              });
-            }
-          }, 800);
-          setTimeout(() => setSimulationStep(15), 2500); // Give time for release animation
-          break;
-        case 15: {
-          addLog('⬆️ Ascending from delivery point...');
-          setThrottle(climbThrottle);
-          
-          // Clear any existing altitude control
-          if (altitudeIntervalRef.current) {
-            clearInterval(altitudeIntervalRef.current);
-            altitudeIntervalRef.current = null;
-          }
-          
-          // ACTIVELY ascend back to safe altitude
-          const returnAlt = isIndoor ? Math.min(envPhysics.maxAltitude * 0.55, envPhysics.maxAltitude - 0.5) : 50;
-          altitudeIntervalRef.current = setInterval(() => {
-            setAltitude(prev => {
-              const diff = returnAlt - prev;
-              if (Math.abs(diff) < 0.05) {
-                if (altitudeIntervalRef.current) {
-                  clearInterval(altitudeIntervalRef.current);
-                  altitudeIntervalRef.current = null;
-                }
-                setThrottle(cruiseThrottle);
-                return returnAlt;
-              }
-              return prev + diff * 0.12; // Climb smoothly
-            });
-          }, 100);
-          
-          // Climb back to safe altitude after delivery
-          const returnAscentTime = isIndoor ? Math.max(1500, (returnAlt - altitude) * 1000) : 2000;
-          setTimeout(() => {
-            if (altitudeIntervalRef.current) {
-              clearInterval(altitudeIntervalRef.current);
-              altitudeIntervalRef.current = null;
-            }
-            setSimulationStep(16);
-          }, returnAscentTime);
-          break;
-        }
-        case 16:
-          addLog('🔄 Morphing back to standard configuration...');
-          handleShapeChange('standard');
-          setTimeout(() => setSimulationStep(17), 2500);
-          break;
-        case 17:
-          addLog('🏠 Returning to home base...');
-          setThrottle(cruiseThrottle);
-          // Wait for movement to complete before proceeding
-          moveToPosition(homePos, () => {
-            addLog('✅ Reached home base');
-            setSimulationStep(18);
-          });
-          break;
-        case 18:
-          addLog('📍 Base location reached, preparing to land...');
-          setThrottle(50); // Hover
-          setVelocity({ x: 0, y: 0 }); // Stop all movement
-          setTimeout(() => setSimulationStep(19), 1500);
-          break;
-        case 19:
-          addLog('🛬 Initiating landing sequence...');
-          setThrottle(landThrottle);
-          setTimeout(() => setSimulationStep(20), isIndoor ? 2000 : 2500);
-          break;
-        case 20: {
-          addLog('✅ Touchdown! Mission completed successfully!');
-          setFlying(false);
-          setThrottle(0);
-          setArmed(false);
-          setDeliveryStatus('ready');
-          setVelocity({ x: 0, y: 0 });
-          const missionTime = totalFlightTime.toFixed(1);
-          const maxAlt = maxAltitudeReached.toFixed(1);
-          const envType = isIndoor ? indoorBounds.name : 'Outdoor';
-          addLog(`📊 Mission Stats - Time: ${missionTime}s | Max Alt: ${maxAlt}m | Environment: ${envType}`);
-          setTimeout(() => {
-            setAutoSimulation(false);
-            setSimulationStep(0);
-          }, 2000);
-          break;
+        // Outdoor defaults if not already set (or could restore previous outdoor state)
+        // For now, we'll keep them as is or reset to defaults if they look "indoor-ish" (which is hard to tell without context)
+        // But let's ensure they are reasonable defaults if we just switched
+        // Actually, let's just leave them be for outdoor, as the user might have set them.
+        // But if we just switched FROM indoor, they might be weird.
+        // Ideally we should have separate state for indoor/outdoor positions, but for now let's just reset to defaults if we switch to outdoor
+        // to avoid confusion, OR we could use the `outdoorStateRef` to restore them if we were tracking them there.
+        
+        // Let's check if we have stored outdoor positions
+        if (outdoorStateRef.current && outdoorStateRef.current.packagePosition) {
+           setPackagePosition(outdoorStateRef.current.packagePosition);
+           setTargetPosition(outdoorStateRef.current.targetPosition);
+        } else {
+           setPackagePosition({ x: 50, y: 50 });
+           setTargetPosition({ x: 85, y: 20 });
         }
       }
     };
@@ -1509,6 +1206,46 @@ function App() {
               window.lastMoveCollisionLog = now;
             }
           }
+        } else {
+          // Outdoor obstacle avoidance
+          const { x: worldX, z: worldZ } = mapToSceneCoords(
+            { x: newX, y: newY },
+            { isIndoor: false }
+          );
+          
+          // Check against known buildings
+          const buildings = [
+            { x: -8, z: -10, radius: 4 },
+            { x: 10, z: -8, radius: 5 },
+            { x: -12, z: 8, radius: 3 }
+          ];
+          
+          for (const building of buildings) {
+            const dist = Math.hypot(worldX - building.x, worldZ - building.z);
+            // Only avoid if low altitude (< 6m)
+            if (dist < building.radius + 1.5 && altitude < 6) {
+              // Simple avoidance: push away from building center
+              const angleToBuilding = Math.atan2(worldZ - building.z, worldX - building.x);
+              const safeDist = building.radius + 2.0; // Push to safe distance
+              
+              const correctedSceneX = building.x + Math.cos(angleToBuilding) * safeDist;
+              const correctedSceneZ = building.z + Math.sin(angleToBuilding) * safeDist;
+              
+              const correctedMap = sceneToMapCoords(
+                { x: correctedSceneX, z: correctedSceneZ },
+                { isIndoor: false }
+              );
+              
+              newX = correctedMap.x;
+              newY = correctedMap.y;
+              
+              const now = Date.now();
+              if (!window.lastMoveCollisionLog || now - window.lastMoveCollisionLog > 2000) {
+                addLog('⚠️ Obstacle avoidance engaged');
+                window.lastMoveCollisionLog = now;
+              }
+            }
+          }
         }
         
         // Check if reached target - tighter tolerance for indoor, looser for outdoor
@@ -1545,10 +1282,41 @@ function App() {
       return;
     }
 
-    moveToPosition({ x: waypoint.x, y: waypoint.y }, () => {
+    // If it's a GPS waypoint (has lat/lon but no x/y), convert to map coords
+    let target = { x: waypoint.x, y: waypoint.y };
+    if (waypoint.lat && waypoint.lon && (waypoint.x === undefined || waypoint.y === undefined)) {
+      target = gpsToPixel({ lat: waypoint.lat, lon: waypoint.lon }, baseGPS);
+    }
+
+    moveToPosition(target, () => {
       addLog(`🧭 Arrived at ${waypoint.label || 'waypoint'}`);
     });
     addLog(`🧭 Navigating to ${waypoint.label || 'waypoint'}`);
+  };
+
+  const handleMapClick = (latlng) => {
+    if (isIndoor) return; // No GPS waypoints in indoor mode
+    
+    const newWaypoint = {
+      id: Date.now(),
+      lat: latlng.lat,
+      lon: latlng.lng,
+      label: `Waypoint ${waypoints.length + 1}`,
+      ...gpsToPixel({ lat: latlng.lat, lon: latlng.lng }, baseGPS)
+    };
+    
+    setWaypoints(prev => [...prev, newWaypoint]);
+    addLog(`📍 Added waypoint at ${latlng.lat.toFixed(6)}, ${latlng.lng.toFixed(6)}`);
+  };
+
+  const handleRemoveWaypoint = (wpToRemove) => {
+    setWaypoints(prev => prev.filter(wp => wp.id !== wpToRemove.id));
+    addLog(`🗑️ Removed ${wpToRemove.label}`);
+  };
+
+  const handleClearWaypoints = () => {
+    setWaypoints([]);
+    addLog('🗑️ Cleared all waypoints');
   };
 
   // Enhanced collision detection with proximity warnings
@@ -1687,37 +1455,352 @@ function App() {
     setTimeout(() => setVelocity({ x: 0, y: 0 }), 200);
   };
 
-  // New: Manual altitude controls
-  const changeAltitude = (direction) => {
-    if (!flying || autoSimulation) return;
+  // Morph animation
+  useEffect(() => {
+    if (morphProgress > 0 && morphProgress < 100) {
+      const timer = setTimeout(() => setMorphProgress(prev => Math.min(prev + 4, 100)), 40);
+      return () => clearTimeout(timer);
+    }
+  }, [morphProgress]);
+
+  const handleShapeChange = (mode) => {
+    if (shapeMode === mode) return;
+    addLog(`🔄 Morphing to ${mode.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')} mode...`);
+    setShapeMode(mode);
+    setMorphProgress(1);
+  };
+
+  useEffect(() => {
+    handleShapeChangeRef.current = handleShapeChange;
+  }, [handleShapeChange]);
+
+  const toggleGrasp = () => {
+    if (!flying) {
+      addLog('⚠️ Must be flying to grasp objects');
+      return;
+    }
     
-    const envPhysics = getEnvironmentPhysics(isIndoor, indoorBounds);
-    const altitudeChange = direction === 'up' ? 1 : -1;
+    const distToPackage = calculateDistance(dronePosition, packagePosition);
     
-    setAltitude(prev => {
-      const newAlt = Math.max(0.2, Math.min(prev + altitudeChange, envPhysics.maxAltitude));
+    if (!graspMode && distToPackage > 10) {
+      addLog('⚠️ Too far from package! Distance: ' + distToPackage.toFixed(1) + ' units');
+      return;
+    }
+    
+    if (!graspMode && packageGrabbed) {
+      addLog('⚠️ Package already grabbed!');
+      return;
+    }
+    
+    const newGraspState = !graspMode;
+    setGraspMode(newGraspState);
+    
+    if (newGraspState && distToPackage <= 10) {
+      setPackageGrabbed(true);
+      setDeliveryStatus('grasped');
+      addLog('📦 Package grasped successfully');
+    } else if (!newGraspState) {
+  setPackageGrabbed(false);
+  setDeliveryStatus('released');
+  addLog('📦 Package released');
+    }
+  };
+
+  const startSimulation = () => {
+    if (autoSimulation) return;
+    addLog('🎬 Starting automated delivery mission...');
+    addLog('📊 Initializing flight telemetry systems...');
+    setAutoSimulation(true);
+    setSimulationStep(0);
+    setDeliveryStatus('ready');
+    setPackageGrabbed(false);
+    setDronePosition({ x: 10, y: 90 });
+    setBattery(100);
+    setTotalFlightTime(0);
+    setMaxAltitudeReached(0);
+  };
+
+  const stopSimulation = () => {
+    addLog('⏸️ Simulation stopped');
+    addLog(`📊 Total flight time: ${totalFlightTime.toFixed(1)}s | Max altitude: ${maxAltitudeReached.toFixed(1)}m`);
+    
+    // Clean up any active intervals
+    if (altitudeIntervalRef.current) {
+      clearInterval(altitudeIntervalRef.current);
+      altitudeIntervalRef.current = null;
+    }
+    if (moveToPositionRef.current) {
+      clearInterval(moveToPositionRef.current);
+      moveToPositionRef.current = null;
+    }
+    
+    setAutoSimulation(false);
+    setSimulationStep(0);
+    setFlying(false);
+    setArmed(false);
+    setGraspMode(false);
+    setPackageGrabbed(false);
+    setVelocity({ x: 0, y: 0 });
+  };
+
+  // Export telemetry data (for real-world testing)
+  const exportTelemetry = () => {
+    const telemetryData = {
+      timestamp: new Date().toISOString(),
+      position: { ...dronePosition, altitude },
+      gps: { ...gpsCoordinates, accuracy: gpsAccuracy, satellites: gpsSatellites },
+      orientation: { pitch, roll, yaw, heading },
+      velocity: { ground: groundSpeed, vertical: verticalSpeed },
+      power: { voltage, current, watts: powerConsumption, battery, cells: batteryCell },
+      motors: { rpm: motorRPM, temperatures: motorTemp },
+      environment: { wind: { speed: windSpeed, direction: windDirection }, temperature, pressure, humidity },
+      sensors: { acceleration, gyroscope, magnetometer },
+      flightController: { cpuLoad, loopTime, mode: flightMode, failsafe: failsafeStatus },
+      stats: { flightTime: totalFlightTime, maxAltitude: maxAltitudeReached, throttle },
+      shapeMode,
+      graspMode,
+      packageGrabbed
+    };
+    
+    const dataStr = JSON.stringify(telemetryData, null, 2);
+    const dataBlob = new Blob([dataStr], { type: 'application/json' });
+    const url = URL.createObjectURL(dataBlob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `drone-telemetry-${Date.now()}.json`;
+    link.click();
+    addLog('📥 Telemetry data exported');
+  };
+
+  return (
+    <div className="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 font-sans p-2 sm:p-4 overflow-x-hidden">
+      {/* Header */}
+      <div className="w-full mb-2 sm:mb-4">
+        <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-2 sm:p-4 shadow-2xl shadow-purple-500/20">
+          {/* Top Row - Logo and Tabs */}
+          <div className="flex items-center justify-between gap-2 mb-2 sm:mb-3">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-shrink-0">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 bg-gradient-to-br from-purple-500 to-pink-500 rounded-lg flex items-center justify-center flex-shrink-0">
+                <Radio className="text-white" size={16} />
+              </div>
+              <div className="min-w-0 hidden sm:block">
+                <h1 className="text-base sm:text-xl font-bold text-white tracking-tight truncate">ShapeShifter Drone</h1>
+                <p className="text-purple-300 text-xs hidden md:block">Flight Control System v3.0</p>
+              </div>
+            </div>
+            
+            {/* Main Tab Switcher - Always visible, centered */}
+            <div className="flex items-center gap-1 p-1 bg-black/40 rounded-xl border border-slate-600/50 flex-shrink-0">
+              <button
+                onClick={() => setMainTab('simulation')}
+                className={`px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 sm:gap-1.5 transition-all duration-300 ${
+                  mainTab === 'simulation'
+                    ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-lg shadow-purple-500/30'
+                    : 'text-gray-400 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <PlayCircle size={14} />
+                <span className="hidden xs:inline">Simulation</span>
+              </button>
+              <button
+                onClick={() => setMainTab('realDrone')}
+                className={`px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 sm:gap-1.5 transition-all duration-300 ${
+                  mainTab === 'realDrone'
+                    ? 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-white shadow-lg shadow-emerald-500/30'
+                    : 'text-gray-400 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <Plane size={14} />
+                <span className="hidden xs:inline">Real Drone</span>
+                {droneConnected && (
+                  <span className="w-2 h-2 bg-green-400 rounded-full animate-pulse" />
+                )}
+              </button>
+            </div>
+            
+            {/* Status Indicators - Right side */}
+            <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0">
+              <div className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs ${
+                signalStrength > 80 ? 'bg-green-500/20 border-green-500/50 text-green-400' : 
+                signalStrength > 50 ? 'bg-yellow-500/20 border-yellow-500/50 text-yellow-400' : 
+                'bg-red-500/20 border-red-500/50 text-red-400'
+              }`}>
+                <Wifi size={12} />
+                <span className="font-semibold hidden sm:inline">{signalStrength.toFixed(0)}%</span>
+              </div>
+              <div className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs ${
+                battery > 50 ? 'bg-blue-500/20 border-blue-500/50 text-blue-400' : 
+                battery > 20 ? 'bg-yellow-500/20 border-yellow-500/50 text-yellow-400' : 
+                'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
+              }`}>
+                <Battery size={12} />
+                <span className="font-semibold">{battery.toFixed(0)}%</span>
+              </div>
+              <div className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-full bg-purple-500/20 border border-purple-500/50">
+                <span className="text-purple-400 text-xs font-semibold">{flightMode}</span>
+              </div>
+            </div>
+          </div>
+          
+          {/* Simulation-specific controls - Second row, only show when on simulation tab */}
+          {mainTab === 'simulation' && (
+          <div className="flex flex-wrap gap-3 items-center pt-2 border-t border-slate-600/30 justify-between sm:justify-start">
+            {/* Primary Actions Group */}
+            <div className="flex items-center gap-2 flex-shrink-0">
+              <button
+                onClick={autoSimulation ? stopSimulation : startSimulation}
+                className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-1 sm:gap-2 transition-all duration-300 flex-shrink-0 ${
+                  autoSimulation
+                    ? 'bg-gradient-to-r from-red-500 to-orange-500 text-white shadow-lg shadow-red-500/50'
+                    : 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-lg shadow-green-500/50'
+                }`}
+              >
+                {autoSimulation ? <PauseCircle size={14} /> : <PlayCircle size={14} />}
+                <span>{autoSimulation ? 'STOP' : 'START'}</span>
+              </button>
+              
+              <button
+                onClick={exportTelemetry}
+                disabled={!flying && totalFlightTime === 0}
+                className={`px-2 sm:px-3 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 transition-all duration-300 ${
+                  flying || totalFlightTime > 0
+                    ? 'bg-blue-500/20 text-blue-400 border border-blue-500/50 hover:bg-blue-500/30'
+                    : 'bg-gray-500/20 text-gray-500 border border-gray-500/30 cursor-not-allowed'
+                }`}
+              >
+                📥 <span className="hidden md:inline">Export</span>
+              </button>
+            </div>
+            
+            {/* Divider - Hidden on mobile */}
+            <div className="w-px h-6 bg-slate-600/50 hidden sm:block" />
+            
+            {/* View Controls Group */}
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-shrink-0">
+              <button
+                onClick={() => setShowMap(!showMap)}
+                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
+                  showMap ? 'bg-blue-500/30 text-blue-400 border border-blue-500/50' : 'bg-white/10 text-purple-300 hover:bg-white/20'
+                }`}
+              >
+                <MapIcon size={12} />
+                <span className="hidden sm:inline">Map</span>
+              </button>
+              <button
+                onClick={handleView3DToggle}
+                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
+                  view3D ? 'bg-purple-500/30 text-purple-400 border border-purple-500/50' : 'bg-white/10 text-purple-300 hover:bg-white/20'
+                }`}
+              >
+                <Camera size={12} />
+                <span className="hidden sm:inline">3D</span>
+              </button>
+            </div>
+            
+            {/* Divider - Hidden on mobile */}
+            <div className="w-px h-6 bg-slate-600/50 hidden sm:block" />
+            
+            {/* Environment & Location Controls - Scrollable on mobile */}
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar flex-1 sm:flex-none justify-end min-w-0">
+              <button
+                onClick={handleEnvironmentToggle}
+                title={isIndoor ? 'Switch to Outdoor' : 'Switch to Indoor'}
+                className={`px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all relative whitespace-nowrap ${
+                  isIndoor 
+                    ? 'bg-yellow-500/80 text-black hover:bg-yellow-500' 
+                    : 'bg-indigo-500/80 text-white hover:bg-indigo-500'
+                }`}
+              >
+                {isIndoor ? <Building2 size={12} /> : <Globe size={12} />}
+                <span className="hidden sm:inline">{isIndoor ? 'Indoor' : 'Outdoor'}</span>
+              </button>
+
+              {isIndoor && (
+                <select
+                  value={Object.keys(INDOOR_BOUNDS).find(k => INDOOR_BOUNDS[k] === indoorBounds) || 'medium'}
+                  onChange={(e) => handleIndoorBoundsChange(e.target.value)}
+                  className="px-2 py-1.5 rounded-lg bg-black/40 text-purple-300 border border-purple-500/50 text-xs font-semibold cursor-pointer hover:bg-black/60 transition-all capitalize"
+                >
+                  {Object.keys(INDOOR_BOUNDS).map(key => (
+                    <option key={key} value={key} className="capitalize">{key}</option>
+                  ))}
+                </select>
+              )}
+              
+              <button
+                onClick={handleGetCurrentLocation}
+                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
+                  useCurrentLocation 
+                    ? 'bg-green-500/80 text-white' 
+                    : 'bg-white/10 text-purple-300 hover:bg-white/20'
+                }`}
+              >
+                <Crosshair size={12} />
+                <span className="hidden md:inline">{useCurrentLocation ? 'GPS Active' : 'Get GPS'}</span>
+              </button>
+              
+              <select
+                value={baseLocation ? (Object.keys(PRESET_LOCATIONS).find(key => PRESET_LOCATIONS[key].lat === baseLocation.lat) || 'custom') : 'custom'}
+                onChange={(e) => {
+                  const location = PRESET_LOCATIONS[e.target.value];
+                  if (location) {
+                    setBaseLocation(location);
+                    addLog(`📍 Location changed to ${location.name}`);
+                  }
+                }}
+                className="px-2 py-1.5 rounded-lg bg-black/40 text-purple-300 border border-purple-500/50 text-xs font-semibold cursor-pointer hover:bg-black/60 transition-all hidden md:block max-w-[100px]"
+              >
+                {Object.entries(PRESET_LOCATIONS).map(([key, loc]) => (
+                  <option key={key} value={key}>{loc.name}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          )}
+        </div>
+      </div>
+
+      {/* Main Content - Conditional based on mainTab */}
+      {mainTab === 'simulation' ? (
+        <div className="simulation-content space-y-3 sm:space-y-4">
+        {/* Main Simulation View */}
+        <div className="w-full">
+          <div className="grid grid-cols-1 lg:grid-cols-4 gap-2 sm:gap-4">
+          {/* Primary View - 3/4 width on large screens */}
+          <DashboardCard
+            className="lg:col-span-3 p-3 sm:p-4 flex flex-col"
+            title={
+              showMap ? (
+                <span className="flex items-center gap-2">
+                  <Globe className="text-blue-400" size={16} />
+                  <span>Map View</span>
+                </span>
+              ) : view3D ? (
+                <span className="flex items-center gap-2">
+                  <Camera className="text-purple-400" size={16} />
+                  <span>3D View</span>
+                </span>
+              ) : (
+                <span className="flex items-center gap-2">
+                  <Camera className="text-blue-400" size={16} />
+                  <span>Grid View</span>
+                </span>
+              )
+            }
+            headerAction={
+              showMap && (
+                <div className="flex gap-1">
       
-      // Check collision at new altitude
-      const collision = checkCollision(dronePosition, newAlt);
-      if (collision.detected) {
-        collision.warnings.forEach(warning => addLog(`🚫 ${warning}`));
-        return collision.corrections.altitude || prev;
-      }
-      
-      // Log altitude change
-      addLog(`📏 Altitude: ${newAlt.toFixed(1)}m ${direction === 'up' ? '↑' : '↓'}`);
-      
-      // Update max altitude reached
-      setMaxAltitudeReached(max => Math.max(max, newAlt));
-      
-      return newAlt;
+      return newPos;
     });
     
-    // Adjust throttle accordingly
-    setThrottle(prev => {
-      const adjustment = direction === 'up' ? 5 : -5;
-      return Math.max(0, Math.min(100, prev + adjustment));
-    });
+    // Set velocity for speed calculation
+    const directions = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+    const [dx, dy] = directions[direction];
+    setVelocity({ x: dx * moveSpeed, y: dy * moveSpeed });
+    
+    // Clear velocity after movement
+    setTimeout(() => setVelocity({ x: 0, y: 0 }), 200);
   };
 
   // Morph animation
@@ -1781,7 +1864,6 @@ function App() {
     setPackageGrabbed(false);
     setDronePosition({ x: 10, y: 90 });
     setBattery(100);
-    setFlightMode('AUTO');
     setTotalFlightTime(0);
     setMaxAltitudeReached(0);
   };
@@ -1807,7 +1889,6 @@ function App() {
     setGraspMode(false);
     setPackageGrabbed(false);
     setVelocity({ x: 0, y: 0 });
-    setFlightMode('MANUAL');
   };
 
   // Export telemetry data (for real-world testing)
@@ -1840,51 +1921,172 @@ function App() {
   };
 
   return (
-    <div className="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 font-sans p-2 sm:p-4">
+    <div className="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 font-sans p-2 sm:p-4 overflow-x-hidden">
       {/* Header */}
       <div className="w-full mb-2 sm:mb-4">
         <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-2 sm:p-4 shadow-2xl shadow-purple-500/20">
-          <div className="flex items-center justify-between flex-wrap gap-2 sm:gap-4">
-            <div className="flex items-center gap-2 sm:gap-3">
-              <div className="w-10 h-10 sm:w-12 sm:h-12 bg-gradient-to-br from-purple-500 to-pink-500 rounded-lg sm:rounded-xl flex items-center justify-center flex-shrink-0">
-                <Radio className="text-white" size={20} />
+          {/* Top Row - Logo and Tabs */}
+          <div className="flex items-center justify-between gap-2 mb-2 sm:mb-3">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-shrink-0">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 bg-gradient-to-br from-purple-500 to-pink-500 rounded-lg flex items-center justify-center flex-shrink-0">
+                <Radio className="text-white" size={16} />
               </div>
-              <div className="min-w-0">
-                <h1 className="text-lg sm:text-2xl font-bold text-white tracking-tight truncate">ShapeShifter Drone</h1>
-                <p className="text-purple-300 text-xs sm:text-sm hidden sm:block">Professional Flight Control System v3.0</p>
+              <div className="min-w-0 hidden sm:block">
+                <h1 className="text-base sm:text-xl font-bold text-white tracking-tight truncate">ShapeShifter Drone</h1>
+                <p className="text-purple-300 text-xs hidden md:block">Flight Control System v3.0</p>
               </div>
             </div>
-            <div className="flex gap-2 sm:gap-4 items-center flex-wrap">
+            
+            {/* Main Tab Switcher - Always visible, centered */}
+            <div className="flex items-center gap-1 p-1 bg-black/40 rounded-xl border border-slate-600/50 flex-shrink-0">
+              <button
+                onClick={() => setMainTab('simulation')}
+                className={`px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 sm:gap-1.5 transition-all duration-300 ${
+                  mainTab === 'simulation'
+                    ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-lg shadow-purple-500/30'
+                    : 'text-gray-400 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <PlayCircle size={14} />
+                <span className="hidden xs:inline">Simulation</span>
+              </button>
+              <button
+                onClick={() => setMainTab('realDrone')}
+                className={`px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 sm:gap-1.5 transition-all duration-300 ${
+                  mainTab === 'realDrone'
+                    ? 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-white shadow-lg shadow-emerald-500/30'
+                    : 'text-gray-400 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <Plane size={14} />
+                <span className="hidden xs:inline">Real Drone</span>
+                {droneConnected && (
+                  <span className="w-2 h-2 bg-green-400 rounded-full animate-pulse" />
+                )}
+              </button>
+            </div>
+            
+            {/* Status Indicators - Right side */}
+            <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0">
+              <div className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs ${
+                signalStrength > 80 ? 'bg-green-500/20 border-green-500/50 text-green-400' : 
+                signalStrength > 50 ? 'bg-yellow-500/20 border-yellow-500/50 text-yellow-400' : 
+                'bg-red-500/20 border-red-500/50 text-red-400'
+              }`}>
+                <Wifi size={12} />
+                <span className="font-semibold hidden sm:inline">{signalStrength.toFixed(0)}%</span>
+              </div>
+              <div className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs ${
+                battery > 50 ? 'bg-blue-500/20 border-blue-500/50 text-blue-400' : 
+                battery > 20 ? 'bg-yellow-500/20 border-yellow-500/50 text-yellow-400' : 
+                'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
+              }`}>
+                <Battery size={12} />
+                <span className="font-semibold">{battery.toFixed(0)}%</span>
+              </div>
+              <div className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-full bg-purple-500/20 border border-purple-500/50">
+                <span className="text-purple-400 text-xs font-semibold">{flightMode}</span>
+              </div>
+            </div>
+          </div>
+          
+          {/* Simulation-specific controls - Second row, only show when on simulation tab */}
+          {mainTab === 'simulation' && (
+          <div className="flex flex-wrap gap-3 items-center pt-2 border-t border-slate-600/30 justify-between sm:justify-start">
+            {/* Primary Actions Group */}
+            <div className="flex items-center gap-2 flex-shrink-0">
               <button
                 onClick={autoSimulation ? stopSimulation : startSimulation}
-                className={`px-3 sm:px-6 py-2 sm:py-3 rounded-lg sm:rounded-xl text-sm sm:text-base font-bold flex items-center gap-1 sm:gap-2 transition-all duration-300 ${
+                className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-1 sm:gap-2 transition-all duration-300 flex-shrink-0 ${
                   autoSimulation
                     ? 'bg-gradient-to-r from-red-500 to-orange-500 text-white shadow-lg shadow-red-500/50'
                     : 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-lg shadow-green-500/50'
                 }`}
               >
-                {autoSimulation ? <PauseCircle size={16} /> : <PlayCircle size={16} />}
-                <span className="hidden sm:inline">{autoSimulation ? 'STOP SIMULATION' : 'START AUTO'}</span>
-                <span className="sm:hidden">{autoSimulation ? 'STOP' : 'START'}</span>
+                {autoSimulation ? <PauseCircle size={14} /> : <PlayCircle size={14} />}
+                <span>{autoSimulation ? 'STOP' : 'START'}</span>
               </button>
+              
               <button
                 onClick={exportTelemetry}
                 disabled={!flying && totalFlightTime === 0}
-                className={`px-2 sm:px-4 py-2 rounded-lg sm:rounded-xl text-sm font-semibold flex items-center gap-1 sm:gap-2 transition-all duration-300 ${
+                className={`px-2 sm:px-3 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 transition-all duration-300 ${
                   flying || totalFlightTime > 0
                     ? 'bg-blue-500/20 text-blue-400 border border-blue-500/50 hover:bg-blue-500/30'
                     : 'bg-gray-500/20 text-gray-500 border border-gray-500/30 cursor-not-allowed'
                 }`}
               >
-                📥 <span className="hidden sm:inline">Export Data</span>
+                📥 <span className="hidden md:inline">Export</span>
               </button>
+            </div>
+            
+            {/* Divider - Hidden on mobile */}
+            <div className="w-px h-6 bg-slate-600/50 hidden sm:block" />
+            
+            {/* View Controls Group */}
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-shrink-0">
               <button
                 onClick={() => setShowMap(!showMap)}
-                className="px-2 sm:px-4 py-2 rounded-lg sm:rounded-xl text-sm font-semibold flex items-center gap-1 sm:gap-2 transition-all duration-300 bg-purple-500/20 text-purple-400 border border-purple-500/50 hover:bg-purple-500/30"
+                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
+                  showMap ? 'bg-blue-500/30 text-blue-400 border border-blue-500/50' : 'bg-white/10 text-purple-300 hover:bg-white/20'
+                }`}
               >
-                {showMap ? <Camera size={14} /> : <MapIcon size={14} />}
-                <span className="hidden sm:inline">{showMap ? 'Grid View' : 'Map View'}</span>
+                <MapIcon size={12} />
+                <span className="hidden sm:inline">Map</span>
               </button>
+              <button
+                onClick={handleView3DToggle}
+                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
+                  view3D ? 'bg-purple-500/30 text-purple-400 border border-purple-500/50' : 'bg-white/10 text-purple-300 hover:bg-white/20'
+                }`}
+              >
+                <Camera size={12} />
+                <span className="hidden sm:inline">3D</span>
+              </button>
+            </div>
+            
+            {/* Divider - Hidden on mobile */}
+            <div className="w-px h-6 bg-slate-600/50 hidden sm:block" />
+            
+            {/* Environment & Location Controls - Scrollable on mobile */}
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar flex-1 sm:flex-none justify-end min-w-0">
+              <button
+                onClick={handleEnvironmentToggle}
+                title={isIndoor ? 'Switch to Outdoor' : 'Switch to Indoor'}
+                className={`px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all relative whitespace-nowrap ${
+                  isIndoor 
+                    ? 'bg-yellow-500/80 text-black hover:bg-yellow-500' 
+                    : 'bg-indigo-500/80 text-white hover:bg-indigo-500'
+                }`}
+              >
+                {isIndoor ? <Building2 size={12} /> : <Globe size={12} />}
+                <span className="hidden sm:inline">{isIndoor ? 'Indoor' : 'Outdoor'}</span>
+              </button>
+
+              {isIndoor && (
+                <select
+                  value={Object.keys(INDOOR_BOUNDS).find(k => INDOOR_BOUNDS[k] === indoorBounds) || 'medium'}
+                  onChange={(e) => handleIndoorBoundsChange(e.target.value)}
+                  className="px-2 py-1.5 rounded-lg bg-black/40 text-purple-300 border border-purple-500/50 text-xs font-semibold cursor-pointer hover:bg-black/60 transition-all capitalize"
+                >
+                  {Object.keys(INDOOR_BOUNDS).map(key => (
+                    <option key={key} value={key} className="capitalize">{key}</option>
+                  ))}
+                </select>
+              )}
+              
+              <button
+                onClick={handleGetCurrentLocation}
+                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
+                  useCurrentLocation 
+                    ? 'bg-green-500/80 text-white' 
+                    : 'bg-white/10 text-purple-300 hover:bg-white/20'
+                }`}
+              >
+                <Crosshair size={12} />
+                <span className="hidden md:inline">{useCurrentLocation ? 'GPS Active' : 'Get GPS'}</span>
+              </button>
+              
               <select
                 value={baseLocation ? (Object.keys(PRESET_LOCATIONS).find(key => PRESET_LOCATIONS[key].lat === baseLocation.lat) || 'custom') : 'custom'}
                 onChange={(e) => {
@@ -1894,136 +2096,53 @@ function App() {
                     addLog(`📍 Location changed to ${location.name}`);
                   }
                 }}
-                className="px-3 py-2 rounded-xl bg-black/40 text-purple-300 border border-purple-500/50 text-sm font-semibold cursor-pointer hover:bg-black/60 transition-all"
+                className="px-2 py-1.5 rounded-lg bg-black/40 text-purple-300 border border-purple-500/50 text-xs font-semibold cursor-pointer hover:bg-black/60 transition-all hidden md:block max-w-[100px]"
               >
                 {Object.entries(PRESET_LOCATIONS).map(([key, loc]) => (
                   <option key={key} value={key}>{loc.name}</option>
                 ))}
               </select>
-              {/* Environment / View controls */}
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  onClick={handleEnvironmentToggle}
-                  title={isIndoor ? 'Switch to Outdoor (States isolated)' : 'Switch to Indoor (States isolated)'}
-                  className={`px-3 py-2 rounded-xl text-sm font-semibold flex items-center gap-1 transition-all relative ${isIndoor ? 'bg-yellow-500 text-black hover:bg-yellow-600' : 'bg-indigo-500 text-white hover:bg-indigo-600'}`}
-                >
-                  {isIndoor ? <Building2 size={16} /> : <Globe size={16} />}
-                  <span>{isIndoor ? 'Indoor' : 'Outdoor'}</span>
-                  {/* Environment isolation indicator */}
-                  <div className="absolute -top-1 -right-1 w-2 h-2 bg-green-400 rounded-full animate-pulse" title="Independent state" />
-                </button>
-
-                <button
-                  onClick={handleView3DToggle}
-                  title={view3D ? 'Switch to 2D view' : 'Switch to 3D view'}
-                  className={`px-3 py-2 rounded-xl text-sm font-semibold flex items-center gap-1 transition-all ${view3D ? 'bg-purple-500 text-white hover:bg-purple-600' : 'bg-black/40 text-purple-300 border border-purple-500/50 hover:bg-black/60'}`}
-                >
-                  <Camera size={16} />
-                  <span>{view3D ? '3D' : '2D'}</span>
-                </button>
-
-                <button
-                  onClick={handleGetCurrentLocation}
-                  title={useCurrentLocation ? "Using your location" : "Get current location"}
-                  className={`px-3 py-2 rounded-xl text-sm font-semibold flex items-center gap-1 transition-all ${
-                    useCurrentLocation 
-                      ? 'bg-green-500 text-white hover:bg-green-600' 
-                      : 'bg-black/40 text-purple-300 border border-purple-500/50 hover:bg-black/60'
-                  }`}
-                >
-                  <Crosshair size={16} />
-                  <span>{useCurrentLocation ? '📍 Your Location' : 'Get GPS'}</span>
-                </button>
-
-                {isIndoor && (
-                  <select
-                    value={Object.keys(INDOOR_BOUNDS).find(k => INDOOR_BOUNDS[k] === indoorBounds) || 'medium'}
-                    onChange={(e) => handleIndoorBoundsChange(e.target.value)}
-                    className="px-3 py-2 rounded-xl bg-black/40 text-purple-300 border border-purple-500/50 text-sm font-semibold cursor-pointer hover:bg-black/60 transition-all capitalize"
-                  >
-                    {Object.keys(INDOOR_BOUNDS).map(key => (
-                      <option key={key} value={key} className="capitalize">{key} Room</option>
-                    ))}
-                  </select>
-                )}
-              </div>
-              <div className={`flex items-center gap-2 px-3 py-1 rounded-full border ${
-                signalStrength > 80 ? 'bg-green-500/20 border-green-500/50' : 
-                signalStrength > 50 ? 'bg-yellow-500/20 border-yellow-500/50' : 
-                'bg-red-500/20 border-red-500/50'
-              }`}>
-                <Wifi size={16} className={
-                  signalStrength > 80 ? 'text-green-400' : 
-                  signalStrength > 50 ? 'text-yellow-400' : 
-                  'text-red-400'
-                } />
-                <span className={`text-sm font-semibold ${
-                  signalStrength > 80 ? 'text-green-400' : 
-                  signalStrength > 50 ? 'text-yellow-400' : 
-                  'text-red-400'
-                }`}>{signalStrength.toFixed(0)}%</span>
-              </div>
-              <div className={`flex items-center gap-2 px-3 py-1 rounded-full border ${
-                battery > 50 ? 'bg-blue-500/20 border-blue-500/50' : 
-                battery > 20 ? 'bg-yellow-500/20 border-yellow-500/50' : 
-                'bg-red-500/20 border-red-500/50 animate-pulse'
-              }`}>
-                <Battery size={16} className={`${
-                  battery > 50 ? 'text-blue-400' : 
-                  battery > 20 ? 'text-yellow-400' : 
-                  'text-red-400'
-                } ${battery <= 10 ? 'animate-bounce' : ''}`} />
-                <span className={`text-sm font-semibold ${
-                  battery > 50 ? 'text-blue-400' : 
-                  battery > 20 ? 'text-yellow-400' : 
-                  'text-red-400'
-                }`}>
-                  {battery.toFixed(0)}%
-                  {battery <= 20 && battery > 10 && ' ⚠️'}
-                  {battery <= 10 && ' 🚨'}
-                </span>
-              </div>
-              <div className="flex items-center gap-2 bg-purple-500/20 px-3 py-1 rounded-full border border-purple-500/50">
-                <span className="text-purple-400 text-sm font-semibold">{flightMode}</span>
-              </div>
             </div>
           </div>
+          )}
         </div>
+      </div>
 
-        {/* New Layout: Simulation with 3D Mini View */}
+      {/* Main Content - Conditional based on mainTab */}
+      {mainTab === 'simulation' ? (
+        <div className="simulation-content space-y-3 sm:space-y-4">
+        {/* Main Simulation View */}
         <div className="w-full">
-          <div className="grid grid-cols-1 xl:grid-cols-3 gap-2 sm:gap-4">
-          {/* Primary View - 2/3 width */}
-          <div className="xl:col-span-2 bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-6 shadow-2xl flex flex-col">
-            <div className="flex items-center justify-between mb-2 sm:mb-4 flex-shrink-0">
-              <h2 className="text-base sm:text-xl font-bold text-white flex items-center gap-2">
-                {showMap ? (
-                  <>
-                    <Globe className="text-blue-400" size={18} />
-                    <span className="hidden sm:inline">Satellite Map View</span>
-                    <span className="sm:hidden">Map</span>
-                  </>
-                ) : view3D ? (
-                  <>
-                    <Camera className="text-purple-400" size={18} />
-                    <span className="hidden sm:inline">3D Simulation View</span>
-                    <span className="sm:hidden">3D</span>
-                  </>
-                ) : (
-                  <>
-                    <Camera className="text-blue-400" size={18} />
-                    <span className="hidden sm:inline">Grid Simulation View</span>
-                    <span className="sm:hidden">Grid</span>
-                  </>
-                )}
-              </h2>
-              {showMap && (
-                <div className="flex gap-1 sm:gap-2">
+          <div className="grid grid-cols-1 lg:grid-cols-4 gap-2 sm:gap-4">
+          {/* Primary View - 3/4 width on large screens */}
+          <DashboardCard
+            className="lg:col-span-3 p-3 sm:p-4 flex flex-col"
+            title={
+              showMap ? (
+                <span className="flex items-center gap-2">
+                  <Globe className="text-blue-400" size={16} />
+                  <span>Map View</span>
+                </span>
+              ) : view3D ? (
+                <span className="flex items-center gap-2">
+                  <Camera className="text-purple-400" size={16} />
+                  <span>3D View</span>
+                </span>
+              ) : (
+                <span className="flex items-center gap-2">
+                  <Camera className="text-blue-400" size={16} />
+                  <span>Grid View</span>
+                </span>
+              )
+            }
+            headerAction={
+              showMap && (
+                <div className="flex gap-1">
                   {['satellite', 'street', 'terrain'].map((type) => (
                     <button
                       key={type}
                       onClick={() => setMapType(type)}
-                      className={`px-2 sm:px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
+                      className={`px-2 py-1 rounded text-xs font-semibold transition-all ${
                         mapType === type
                           ? 'bg-purple-500 text-white'
                           : 'bg-white/10 text-purple-300 hover:bg-white/20'
@@ -2033,10 +2152,11 @@ function App() {
                     </button>
                   ))}
                 </div>
-              )}
-            </div>
+              )
+            }
+          >
             
-            <div className="w-full h-96 sm:h-[500px] lg:h-[600px] bg-gradient-to-br from-slate-800 to-slate-900 rounded-lg sm:rounded-xl flex items-center justify-center relative overflow-hidden border-2 border-purple-500/30">
+            <div className="w-full h-64 sm:h-80 md:h-96 lg:h-[450px] bg-gradient-to-br from-slate-800 to-slate-900 rounded-lg flex items-center justify-center relative overflow-hidden border border-purple-500/30">
               {showMap ? (
                 baseLocation ? (
                   <MapView
@@ -2049,6 +2169,8 @@ function App() {
                     altitude={altitude}
                     mapType={mapType}
                     centerOn={mapCenterOn}
+                    onMapClick={handleMapClick}
+                    waypoints={waypoints}
                   />
                 ) : (
                   <div className="text-purple-300 text-center p-4">
@@ -2260,84 +2382,72 @@ function App() {
               )}
             </div>
 
-            {/* Primary Telemetry - Horizontal Below Simulation */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3 mt-2 sm:mt-4 flex-shrink-0">
-              <div className="bg-white/5 p-2 sm:p-3 rounded-lg border border-purple-500/20">
-                <div className="text-xs text-purple-300">Altitude</div>
-                <div className="text-lg sm:text-xl font-bold text-white">{altitude.toFixed(1)}m</div>
-                <div className="text-xs text-purple-400">↑ {verticalSpeed.toFixed(1)} m/s</div>
+            {/* Primary Telemetry - Compact horizontal strip */}
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 sm:gap-2 mt-2 flex-shrink-0">
+              <div className="bg-white/5 p-1.5 sm:p-2 rounded border border-purple-500/20">
+                <div className="text-[10px] text-purple-300">Altitude</div>
+                <div className="text-sm sm:text-base font-bold text-white">{altitude.toFixed(1)}m</div>
               </div>
-              <div className="bg-white/5 p-2 sm:p-3 rounded-lg border border-purple-500/20">
-                <div className="text-xs text-purple-300">Speed</div>
-                <div className="text-lg sm:text-xl font-bold text-white">{groundSpeed.toFixed(1)}m/s</div>
-                <div className="text-xs text-purple-400">{(groundSpeed * 3.6).toFixed(1)} km/h</div>
+              <div className="bg-white/5 p-1.5 sm:p-2 rounded border border-purple-500/20">
+                <div className="text-[10px] text-purple-300">Speed</div>
+                <div className="text-sm sm:text-base font-bold text-white">{groundSpeed.toFixed(1)}m/s</div>
               </div>
-              <div className="bg-white/5 p-2 sm:p-3 rounded-lg border border-purple-500/20">
-                <div className="text-xs text-purple-300">Distance</div>
-                <div className="text-lg sm:text-xl font-bold text-white">
-                  {baseDistanceLabel}
-                </div>
-                <div className="text-xs text-purple-400">from base</div>
+              <div className="bg-white/5 p-1.5 sm:p-2 rounded border border-purple-500/20">
+                <div className="text-[10px] text-purple-300">Distance</div>
+                <div className="text-sm sm:text-base font-bold text-white">{baseDistanceLabel}</div>
               </div>
-              <div className="bg-white/5 p-2 sm:p-3 rounded-lg border border-purple-500/20">
-                <div className="text-xs text-purple-300">Throttle</div>
-                <div className="text-lg sm:text-xl font-bold text-white">{throttle.toFixed(0)}%</div>
-                <div className="text-xs text-purple-400">power</div>
+              <div className="bg-white/5 p-1.5 sm:p-2 rounded border border-purple-500/20">
+                <div className="text-[10px] text-purple-300">Throttle</div>
+                <div className="text-sm sm:text-base font-bold text-white">{throttle.toFixed(0)}%</div>
               </div>
-              <div className="bg-white/5 p-2 sm:p-3 rounded-lg border border-purple-500/20">
-                <div className="text-xs text-purple-300">Flight Time</div>
-                <div className="text-lg sm:text-xl font-bold text-white">{totalFlightTime.toFixed(0)}s</div>
-                <div className="text-xs text-purple-400">elapsed</div>
+              <div className="bg-white/5 p-1.5 sm:p-2 rounded border border-purple-500/20">
+                <div className="text-[10px] text-purple-300">Flight Time</div>
+                <div className="text-sm sm:text-base font-bold text-white">{totalFlightTime.toFixed(0)}s</div>
               </div>
-              <div className="bg-white/5 p-2 sm:p-3 rounded-lg border border-purple-500/20">
-                <div className="text-xs text-purple-300">Max Alt</div>
-                <div className="text-lg sm:text-xl font-bold text-white">{maxAltitudeReached.toFixed(1)}m</div>
-                <div className="text-xs text-purple-400">record</div>
+              <div className="bg-white/5 p-1.5 sm:p-2 rounded border border-purple-500/20">
+                <div className="text-[10px] text-purple-300">Max Alt</div>
+                <div className="text-sm sm:text-base font-bold text-white">{maxAltitudeReached.toFixed(1)}m</div>
               </div>
             </div>
-          </div>
+          </DashboardCard>
 
-          {/* 3D Mini View & Controls - 1/3 width */}
-          <div className="xl:col-span-1 flex flex-col gap-2 sm:gap-4">
-            <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-4 shadow-2xl flex-shrink-0">
-              <h3 className="text-lg font-bold text-white mb-3 flex items-center gap-2">
-                <Camera className="text-purple-400" size={20} />
-                3D Drone View
-              </h3>
-              <div className="aspect-square">
-                <Drone3DMiniView
-                  dronePosition={dronePosition}
-                  droneRotation={[pitch * Math.PI / 180, roll * Math.PI / 180, yaw * Math.PI / 180]}
-                  flying={flying}
-                  armed={armed}
-                  throttle={throttle}
-                  shapeMode={shapeMode}
-                  graspMode={graspMode}
-                  altitude={altitude}
-                />
+          {/* 3D Mini View - Right side column */}
+          <DashboardCard title="3D Drone View" icon={Camera} className="lg:col-span-1 p-3">
+            
+            <div className="aspect-square max-h-48 sm:max-h-64">
+              <Drone3DMiniView
+                dronePosition={dronePosition}
+                droneRotation={[pitch * Math.PI / 180, roll * Math.PI / 180, yaw * Math.PI / 180]}
+                flying={flying}
+                armed={armed}
+                throttle={throttle}
+                shapeMode={shapeMode}
+                graspMode={graspMode}
+                altitude={altitude}
+              />
+            </div>
+            <div className="mt-2 grid grid-cols-3 gap-1 text-xs">
+              <div className="bg-white/5 p-1 rounded text-center">
+                <span className="text-purple-300">P</span>
+                <span className="text-white font-semibold ml-1">{pitch.toFixed(1)}°</span>
               </div>
-              <div className="mt-3 space-y-2">
-                <div className="flex justify-between text-sm">
-                  <span className="text-purple-300">Pitch:</span>
-                  <span className="text-white font-semibold">{pitch.toFixed(1)}°</span>
-                </div>
-                <div className="flex justify-between text-sm">
-                  <span className="text-purple-300">Roll:</span>
-                  <span className="text-white font-semibold">{roll.toFixed(1)}°</span>
-                </div>
-                <div className="flex justify-between text-sm">
-                  <span className="text-purple-300">Yaw:</span>
-                  <span className="text-white font-semibold">{yaw.toFixed(1)}°</span>
-                </div>
+              <div className="bg-white/5 p-1 rounded text-center">
+                <span className="text-purple-300">R</span>
+                <span className="text-white font-semibold ml-1">{roll.toFixed(1)}°</span>
+              </div>
+              <div className="bg-white/5 p-1 rounded text-center">
+                <span className="text-purple-300">Y</span>
+                <span className="text-white font-semibold ml-1">{yaw.toFixed(1)}°</span>
               </div>
             </div>
-          </div>
+          </DashboardCard>
+        </div>
         </div>
 
-          {/* Control Panels Below - Responsive Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 sm:gap-4 flex-shrink-0">
-            {/* Parameters Panel Column */}
-            <div className="lg:col-span-1">
+          {/* Control Panels - 2 Row Grid on mobile, 4 columns on desktop */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 sm:gap-3">
+            {/* Column 1: Parameters Panel */}
+            <div className="sm:col-span-1">
               <ParametersPanel
                 parameters={parameters}
                 onParameterChange={handleParameterChange}
@@ -2346,37 +2456,34 @@ function App() {
               />
             </div>
 
-            {/* Shape & Grasp Column */}
-            <div className="space-y-2 sm:space-y-4">
-              <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-6 shadow-2xl">
-                <h2 className="text-base sm:text-xl font-bold text-white mb-2 sm:mb-4 flex items-center gap-2">
-                  <Zap className="text-yellow-400" size={18} />
-                  Morphing Control
-                </h2>
+            {/* Column 2: Morphing & Manual Controls */}
+            <div className="space-y-2">
+              {/* Morphing Panel */}
+              <DashboardCard title="Morphing" icon={Zap} className="p-3">
                 
-                <div className="space-y-2 sm:space-y-3">
+                <div className="grid grid-cols-2 gap-1">
                   {['standard', 'wide-grasp', 'precision', 'compact'].map((mode) => (
                     <button
                       key={mode}
                       onClick={() => handleShapeChange(mode)}
-                      className={`w-full py-2 sm:py-3 px-3 sm:px-4 rounded-lg sm:rounded-xl text-sm sm:text-base font-semibold transition-all duration-300 ${
+                      className={`py-1.5 px-2 rounded text-xs font-semibold transition-all ${
                         shapeMode === mode
-                          ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-lg shadow-purple-500/50 scale-105'
+                          ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-lg'
                           : 'bg-white/10 text-purple-200 hover:bg-white/20'
                       }`}
                     >
-                      {mode.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')} Mode
+                      {mode === 'wide-grasp' ? 'W-Grasp' : mode.charAt(0).toUpperCase() + mode.slice(1)}
                     </button>
                   ))}
                 </div>
 
                 {morphProgress > 0 && morphProgress < 100 && (
-                  <div className="mt-4">
-                    <div className="flex justify-between text-sm text-purple-300 mb-2">
+                  <div className="mt-2">
+                    <div className="flex justify-between text-xs text-purple-300 mb-1">
                       <span>Morphing...</span>
                       <span>{morphProgress}%</span>
                     </div>
-                    <div className="w-full bg-white/10 rounded-full h-3 overflow-hidden">
+                    <div className="w-full bg-white/10 rounded-full h-1.5 overflow-hidden">
                       <div 
                         className="h-full bg-gradient-to-r from-purple-500 to-pink-500 transition-all duration-100 rounded-full"
                         style={{ width: `${morphProgress}%` }}
@@ -2384,44 +2491,270 @@ function App() {
                     </div>
                   </div>
                 )}
-              </div>
+              </DashboardCard>
 
               {/* Grasp Control */}
-              <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-6 shadow-2xl">
-                <h2 className="text-base sm:text-xl font-bold text-white mb-2 sm:mb-4 flex items-center gap-2">
-                  <Package className="text-green-400" size={18} />
-                  Grasp System
-                </h2>
-                
+              <DashboardCard title="Grasp System" icon={Package} className="p-3">
                 <button
                   onClick={toggleGrasp}
-                  className={`w-full py-3 sm:py-4 px-3 sm:px-4 rounded-lg sm:rounded-xl font-bold text-sm sm:text-lg transition-all duration-300 ${
+                  className={`w-full py-2 px-3 rounded-lg font-bold text-sm transition-all ${
                     graspMode
-                      ? 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-lg shadow-green-500/50'
-                      : 'bg-gradient-to-r from-orange-500 to-red-500 text-white shadow-lg shadow-orange-500/50'
+                      ? 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-lg'
+                      : 'bg-gradient-to-r from-orange-500 to-red-500 text-white shadow-lg'
                   }`}
                 >
-                  {graspMode ? '✓ Object Grasped' : '○ Ready to Grasp'}
+                  {graspMode ? '✓ Grasped' : '○ Ready'}
                 </button>
 
-                <div className="mt-3 sm:mt-4 p-2 sm:p-3 bg-white/5 rounded-lg border border-purple-500/20">
-                  <div className="text-xs sm:text-sm text-purple-300">Delivery Status:</div>
-                  <div className="text-base sm:text-lg font-bold text-white capitalize">{deliveryStatus}</div>
+                <div className="mt-2 p-2 bg-white/5 rounded border border-purple-500/20">
+                  <div className="text-xs text-purple-300">Delivery Status:</div>
+                  <div className="text-sm font-bold text-white capitalize">{deliveryStatus}</div>
                 </div>
-              </div>
+              </DashboardCard>
 
+              {/* Manual Flight Control (Moved from Col 4) */}
+              <DashboardCard title="Manual Control" icon={Navigation} className="p-3">
+                <div className="space-y-2">
+                  <button
+                    onClick={() => setArmed(!armed)}
+                    className={`w-full py-2 px-3 rounded-lg text-sm font-bold transition-all duration-300 ${
+                      armed
+                        ? 'bg-gradient-to-r from-red-500 to-orange-500 text-white shadow-lg shadow-red-500/50'
+                        : 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-lg shadow-green-500/50'
+                    }`}
+                  >
+                    {armed ? '⚠ DISARM' : '✓ ARM MOTORS'}
+                  </button>
+
+                  <button
+                    onClick={() => armed && setFlying(!flying)}
+                    disabled={!armed}
+                    className={`w-full py-2 px-3 rounded-lg font-bold text-sm transition-all duration-300 flex items-center justify-center gap-2 ${
+                      !armed
+                        ? 'bg-gray-600 text-gray-400 cursor-not-allowed'
+                        : flying
+                        ? 'bg-gradient-to-r from-orange-500 to-red-500 text-white shadow-lg shadow-orange-500/50'
+                        : 'bg-gradient-to-r from-blue-500 to-purple-500 text-white shadow-lg shadow-blue-500/50'
+                    }`}
+                  >
+                    {flying ? <Square size={14} /> : <Play size={14} />}
+                    {flying ? 'LAND' : 'TAKE OFF'}
+                  </button>
+                </div>
+
+                {/* Directional Controls */}
+                <div className="mt-3">
+                  <div className="grid grid-cols-3 gap-1">
+                    <div />
+                    <button 
+                      onClick={() => moveManually('up')}
+                      disabled={!flying || autoSimulation}
+                      className={`aspect-square rounded flex items-center justify-center text-white font-bold text-lg transition-all ${
+                        flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
+                      }`}
+                    >
+                      ▲
+                    </button>
+                    <div />
+                    <button 
+                      onClick={() => moveManually('left')}
+                      disabled={!flying || autoSimulation}
+                      className={`aspect-square rounded flex items-center justify-center text-white font-bold text-lg transition-all ${
+                        flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
+                      }`}
+                    >
+                      ◄
+                    </button>
+                    <button 
+                      onClick={() => setDronePosition({ x: 10, y: 90 })}
+                      disabled={!flying || autoSimulation}
+                      className={`aspect-square rounded flex items-center justify-center text-white font-bold text-lg transition-all border ${
+                        flying && !autoSimulation 
+                          ? 'bg-purple-500/30 hover:bg-purple-500/50 border-purple-500 active:bg-purple-500/60' 
+                          : 'bg-purple-500/10 border-purple-500/30 cursor-not-allowed opacity-50'
+                      }`}
+                    >
+                      ●
+                    </button>
+                    <button 
+                      onClick={() => moveManually('right')}
+                      disabled={!flying || autoSimulation}
+                      className={`aspect-square rounded flex items-center justify-center text-white font-bold text-lg transition-all ${
+                        flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
+                      }`}
+                    >
+                      ►
+                    </button>
+                    <div />
+                    <button 
+                      onClick={() => moveManually('down')}
+                      disabled={!flying || autoSimulation}
+                      className={`aspect-square rounded flex items-center justify-center text-white font-bold text-lg transition-all ${
+                        flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
+                      }`}
+                    >
+                      ▼
+                    </button>
+                    <div />
+                  </div>
+                </div>
+              </DashboardCard>
+            </div>
+
+            {/* Column 3: Advanced Telemetry Panel */}
+            <DashboardCard 
+              title="Flight Telemetry" 
+              className="p-3 sm:p-4"
+              headerAction={
+                <div className={`text-xs px-2 py-1 rounded ${
+                  failsafeStatus === 'OK' ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'
+                }`}>
+                  {failsafeStatus}
+                </div>
+              }
+            >
+                
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-3 text-xs">
+                  {/* Orientation */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">Orientation</div>
+                    <div className="text-white">Pitch: {pitch.toFixed(1)}°</div>
+                    <div className="text-white">Roll: {roll.toFixed(1)}°</div>
+                    <div className="text-white">Yaw: {yaw.toFixed(1)}°</div>
+                  </div>
+
+                  {/* GPS */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">GPS ({gpsSatellites} sats)</div>
+                    <div className="text-white">{gpsCoordinates.lat.toFixed(6)}°N</div>
+                    <div className="text-white">{Math.abs(gpsCoordinates.lon).toFixed(6)}°W</div>
+                    <div className="text-green-400">±{gpsAccuracy.toFixed(1)}m</div>
+                  </div>
+
+                  {/* Power */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">Power & Battery</div>
+                    <div className="text-white">Voltage: {voltage.toFixed(2)}V</div>
+                    <div className="text-white">Current: {current.toFixed(2)}A</div>
+                    <div className="text-yellow-400">{powerConsumption.toFixed(0)}W</div>
+                    <div className={`text-sm mt-1 ${battery > 20 ? 'text-green-400' : 'text-red-400'}`}>
+                      Battery: {battery.toFixed(1)}%
+                      {flying && (
+                        <span className="text-xs ml-1">
+                          ({(battery / (current / 5)).toFixed(0)}min)
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 mt-1">
+                      {batteryCell.map((cell, i) => (
+                        <div key={i} className={`text-xs ${cell > 3.7 ? 'text-green-300' : cell > 3.5 ? 'text-yellow-300' : 'text-red-300'}`}>
+                          {cell.toFixed(2)}V
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Motors */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">Motors (RPM)</div>
+                    <div className="grid grid-cols-2 gap-1">
+                      <div className="text-white text-xs">M1: {motorRPM[0]}</div>
+                      <div className="text-white text-xs">M2: {motorRPM[1]}</div>
+                      <div className="text-white text-xs">M3: {motorRPM[2]}</div>
+                      <div className="text-white text-xs">M4: {motorRPM[3]}</div>
+                    </div>
+                  </div>
+
+                  {/* Environment */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">Environment</div>
+                    <div className="text-white">Wind: {windSpeed.toFixed(1)} m/s @ {windDirection.toFixed(0)}°</div>
+                    <div className="text-white">Temp: {temperature.toFixed(1)}°C</div>
+                    <div className="text-white">{pressure.toFixed(1)} hPa</div>
+                  </div>
+
+                  {/* Flight Controller */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">Flight Controller</div>
+                    <div className="text-white">CPU: {cpuLoad.toFixed(0)}%</div>
+                    <div className="text-white">Loop: {loopTime.toFixed(0)}μs</div>
+                    <div className="text-white">Mode: {flightMode}</div>
+                    <div className={`text-sm mt-1 font-semibold ${
+                      failsafeStatus === 'OK' ? 'text-green-400' : 
+                      failsafeStatus.includes('LOW') ? 'text-yellow-400' : 
+                      'text-red-400 animate-pulse'
+                    }`}>
+                      {failsafeStatus === 'OK' ? '✓ All Systems OK' : `⚠️ ${failsafeStatus.replace(/_/g, ' ')}`}
+                    </div>
+                  </div>
+
+                  {/* Battery Cells */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">Battery Cells (4S)</div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {batteryCell.map((v, i) => (
+                        <div key={i} className={`text-xs ${v < 3.5 ? 'text-red-400' : 'text-green-400'}`}>
+                          S{i+1}: {v.toFixed(2)}V
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* IMU Sensors */}
+                  <div className="bg-white/5 p-2 rounded">
+                    <div className="text-purple-300 mb-1">IMU Sensors</div>
+                    <div className="text-white text-xs">Accel: {acceleration.z.toFixed(2)} m/s²</div>
+                    <div className="text-white text-xs">Gyro: {gyroscope.z.toFixed(3)} rad/s</div>
+                    <div className="text-white text-xs">Hdg: {heading.toFixed(0)}°</div>
+                  </div>
+
+                  {/* Flight Stats */}
+                  <div className="bg-white/5 p-2 rounded col-span-1 sm:col-span-2">
+                    <div className="text-purple-300 mb-1">Flight Statistics</div>
+                    <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
+                      <span className="text-white whitespace-nowrap">Flight Time: {totalFlightTime.toFixed(1)}s</span>
+                      <span className="text-white whitespace-nowrap">Max Alt: {maxAltitudeReached.toFixed(1)}m</span>
+                      <span className="text-white whitespace-nowrap">Throttle: {throttle.toFixed(0)}%</span>
+                    </div>
+                  </div>
+
+                  {/* Motor Temps */}
+                  <div className="bg-white/5 p-2 rounded col-span-1 sm:col-span-2">
+                    <div className="text-purple-300 mb-1">Motor Temperatures</div>
+                    <div className="grid grid-cols-4 gap-2">
+                      {motorTemp.map((temp, i) => (
+                        <div key={i} className="flex flex-col">
+                          <div className={`text-xs ${temp > 70 ? 'text-red-400' : temp > 50 ? 'text-yellow-400' : 'text-green-400'}`}>
+                            M{i+1}: {temp.toFixed(0)}°C
+                          </div>
+                          <div className="w-full bg-black/30 h-1 rounded mt-1">
+                            <div 
+                              className={`h-full rounded ${temp > 70 ? 'bg-red-500' : temp > 50 ? 'bg-yellow-500' : 'bg-green-500'}`}
+                              style={{ width: `${(temp / 85) * 100}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+            </DashboardCard>
+
+            {/* Column 4: Mission & Info */}
+            <div className="space-y-2">
               <WaypointsPanel
                 waypoints={quickWaypoints}
                 activeId="drone"
                 onSelect={handleWaypointSelect}
+                onRemove={handleRemoveWaypoint}
+                onClear={handleClearWaypoints}
               />
 
               {/* Mission Log */}
-              <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-6 shadow-2xl">
-                <h2 className="text-base sm:text-xl font-bold text-white mb-2 sm:mb-4">Mission Log</h2>
-                <div className="space-y-1 sm:space-y-2 h-32 sm:h-40 overflow-y-auto">
+              <DashboardCard title="Mission Log" className="p-3">
+                <div className="space-y-1 h-24 overflow-y-auto">
                   {missionLog.length === 0 ? (
-                    <div className="text-purple-300 text-sm italic">No activity yet...</div>
+                    <div className="text-purple-300 text-xs italic">No activity yet...</div>
                   ) : (
                     missionLog.map((log, idx) => (
                       <div key={idx} className="text-green-400 text-xs font-mono bg-black/30 p-2 rounded">
@@ -2430,406 +2763,131 @@ function App() {
                     ))
                   )}
                 </div>
-              </div>
-            </div>
+              </DashboardCard>
 
-          {/* Center Column - Advanced Telemetry Panel */}
-          <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-4 shadow-2xl">
-            <div className="bg-black/40 backdrop-blur-xl border border-blue-500/30 rounded-lg sm:rounded-xl p-2 sm:p-4">
-              <div className="flex items-center justify-between mb-2 sm:mb-3">
-                <h3 className="text-xs sm:text-sm font-bold text-blue-300">Flight Telemetry</h3>
-                <div className={`text-xs px-2 py-1 rounded ${
-                  failsafeStatus === 'OK' ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'
-                }`}>
-                  {failsafeStatus}
-                </div>
-              </div>
-              
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-3 text-xs">
-                {/* Orientation */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">Orientation</div>
-                  <div className="text-white">Pitch: {pitch.toFixed(1)}°</div>
-                  <div className="text-white">Roll: {roll.toFixed(1)}°</div>
-                  <div className="text-white">Yaw: {yaw.toFixed(1)}°</div>
-                </div>
-
-                {/* GPS */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">GPS ({gpsSatellites} sats)</div>
-                  <div className="text-white">{gpsCoordinates.lat.toFixed(6)}°N</div>
-                  <div className="text-white">{Math.abs(gpsCoordinates.lon).toFixed(6)}°W</div>
-                  <div className="text-green-400">±{gpsAccuracy.toFixed(1)}m</div>
-                </div>
-
-                {/* Power */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">Power & Battery</div>
-                  <div className="text-white">Voltage: {voltage.toFixed(2)}V</div>
-                  <div className="text-white">Current: {current.toFixed(2)}A</div>
-                  <div className="text-yellow-400">{powerConsumption.toFixed(0)}W</div>
-                  <div className={`text-sm mt-1 ${battery > 20 ? 'text-green-400' : 'text-red-400'}`}>
-                    Battery: {battery.toFixed(1)}%
-                    {flying && (
-                      <span className="text-xs ml-1">
-                        ({(battery / (current / 5)).toFixed(0)}min)
-                      </span>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-4 gap-1 mt-1">
-                    {batteryCell.map((cell, i) => (
-                      <div key={i} className={`text-xs ${cell > 3.7 ? 'text-green-300' : cell > 3.5 ? 'text-yellow-300' : 'text-red-300'}`}>
-                        {cell.toFixed(2)}V
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Motors */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">Motors (RPM)</div>
-                  <div className="grid grid-cols-2 gap-1">
-                    <div className="text-white text-xs">M1: {motorRPM[0]}</div>
-                    <div className="text-white text-xs">M2: {motorRPM[1]}</div>
-                    <div className="text-white text-xs">M3: {motorRPM[2]}</div>
-                    <div className="text-white text-xs">M4: {motorRPM[3]}</div>
-                  </div>
-                </div>
-
-                {/* Environment */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">Environment</div>
-                  <div className="text-white">Wind: {windSpeed.toFixed(1)} m/s @ {windDirection.toFixed(0)}°</div>
-                  <div className="text-white">Temp: {temperature.toFixed(1)}°C</div>
-                  <div className="text-white">{pressure.toFixed(1)} hPa</div>
-                </div>
-
-                {/* Flight Controller */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">Flight Controller</div>
-                  <div className="text-white">CPU: {cpuLoad.toFixed(0)}%</div>
-                  <div className="text-white">Loop: {loopTime.toFixed(0)}μs</div>
-                  <div className="text-white">Mode: {flightMode}</div>
-                  <div className={`text-sm mt-1 font-semibold ${
-                    failsafeStatus === 'OK' ? 'text-green-400' : 
-                    failsafeStatus.includes('LOW') ? 'text-yellow-400' : 
-                    'text-red-400 animate-pulse'
-                  }`}>
-                    {failsafeStatus === 'OK' ? '✓ All Systems OK' : `⚠️ ${failsafeStatus.replace(/_/g, ' ')}`}
-                  </div>
-                </div>
-
-                {/* Battery Cells */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">Battery Cells (4S)</div>
-                  <div className="grid grid-cols-2 gap-1">
-                    {batteryCell.map((v, i) => (
-                      <div key={i} className={`text-xs ${v < 3.5 ? 'text-red-400' : 'text-green-400'}`}>
-                        S{i+1}: {v.toFixed(2)}V
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* IMU Sensors */}
-                <div className="bg-white/5 p-2 rounded">
-                  <div className="text-purple-300 mb-1">IMU Sensors</div>
-                  <div className="text-white text-xs">Accel: {acceleration.z.toFixed(2)} m/s²</div>
-                  <div className="text-white text-xs">Gyro: {gyroscope.z.toFixed(3)} rad/s</div>
-                  <div className="text-white text-xs">Hdg: {heading.toFixed(0)}°</div>
-                </div>
-
-                {/* Flight Stats */}
-                <div className="bg-white/5 p-2 rounded col-span-2">
-                  <div className="text-purple-300 mb-1">Flight Statistics</div>
-                  <div className="flex justify-between">
-                    <span className="text-white">Flight Time: {totalFlightTime.toFixed(1)}s</span>
-                    <span className="text-white">Max Alt: {maxAltitudeReached.toFixed(1)}m</span>
-                    <span className="text-white">Throttle: {throttle.toFixed(0)}%</span>
-                  </div>
-                </div>
-
-                {/* Motor Temps */}
-                <div className="bg-white/5 p-2 rounded col-span-2">
-                  <div className="text-purple-300 mb-1">Motor Temperatures</div>
-                  <div className="flex justify-between gap-2">
-                    {motorTemp.map((temp, i) => (
-                      <div key={i} className="flex-1">
-                        <div className={`text-xs ${temp > 70 ? 'text-red-400' : temp > 50 ? 'text-yellow-400' : 'text-green-400'}`}>
-                          M{i+1}: {temp.toFixed(0)}°C
-                        </div>
-                        <div className="w-full bg-black/30 h-1 rounded mt-1">
-                          <div 
-                            className={`h-full rounded ${temp > 70 ? 'bg-red-500' : temp > 50 ? 'bg-yellow-500' : 'bg-green-500'}`}
-                            style={{ width: `${(temp / 85) * 100}%` }}
-                          />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Right Panel - Flight Control */}
-          <div className="space-y-2 sm:space-y-4">
-            <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-6 shadow-2xl">
-              <h2 className="text-base sm:text-xl font-bold text-white mb-2 sm:mb-4 flex items-center gap-2">
-                <Navigation className="text-blue-400" size={18} />
-                Flight Control
-              </h2>
-              
-              <div className="space-y-2 sm:space-y-3">
-                <button
-                  onClick={() => setArmed(!armed)}
-                  className={`w-full py-2 sm:py-3 px-3 sm:px-4 rounded-lg sm:rounded-xl text-sm sm:text-base font-bold transition-all duration-300 ${
-                    armed
-                      ? 'bg-gradient-to-r from-red-500 to-orange-500 text-white shadow-lg shadow-red-500/50'
-                      : 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-lg shadow-green-500/50'
-                  }`}
-                >
-                  {armed ? '⚠ DISARM' : '✓ ARM MOTORS'}
-                </button>
-
-                <button
-                  onClick={() => armed && setFlying(!flying)}
-                  disabled={!armed}
-                  className={`w-full py-3 sm:py-4 px-3 sm:px-4 rounded-lg sm:rounded-xl font-bold text-base sm:text-lg transition-all duration-300 flex items-center justify-center gap-2 ${
-                    !armed
-                      ? 'bg-gray-600 text-gray-400 cursor-not-allowed'
-                      : flying
-                      ? 'bg-gradient-to-r from-orange-500 to-red-500 text-white shadow-lg shadow-orange-500/50'
-                      : 'bg-gradient-to-r from-blue-500 to-purple-500 text-white shadow-lg shadow-blue-500/50'
-                  }`}
-                >
-                  {flying ? <Square size={18} /> : <Play size={18} />}
-                  {flying ? 'LAND' : 'TAKE OFF'}
-                </button>
-              </div>
-
-              {/* Directional Controls */}
-              <div className="mt-4 sm:mt-6">
-                <div className="text-xs sm:text-sm text-purple-300 mb-2 sm:mb-3 font-semibold">Manual Control {!flying && '(Must be flying)'}</div>
-                <div className="grid grid-cols-3 gap-1 sm:gap-2">
-                  <div />
+              {/* Mission Presets */}
+              <DashboardCard title="Quick Actions" icon={Settings} className="p-3">
+                <div className="space-y-1">
                   <button 
-                    onClick={() => moveManually('up')}
-                    disabled={!flying || autoSimulation}
-                    title="Move Forward"
-                    className={`aspect-square rounded-lg flex items-center justify-center text-white font-bold text-xl transition-all ${
-                      flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
-                    }`}
+                    onClick={() => {
+                      setTargetPosition({ x: 90, y: 20 });
+                      addLog('🎯 Target updated to delivery zone');
+                    }}
+                    className="w-full py-1.5 px-3 rounded text-xs transition-all bg-white/10 hover:bg-white/20 text-purple-200"
                   >
-                    ▲
-                  </button>
-                  <div />
-                  <button 
-                    onClick={() => moveManually('left')}
-                    disabled={!flying || autoSimulation}
-                    title="Move Left"
-                    className={`aspect-square rounded-lg flex items-center justify-center text-white font-bold text-xl transition-all ${
-                      flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
-                    }`}
-                  >
-                    ◄
+                    🎯 Set Delivery Target
                   </button>
                   <button 
-                    onClick={() => setDronePosition({ x: 10, y: 90 })}
+                    onClick={() => {
+                      if (flying) {
+                        moveToPosition(packagePosition);
+                        addLog('🚁 Flying to package location');
+                      }
+                    }}
                     disabled={!flying || autoSimulation}
-                    title="Return to Base"
-                    className={`aspect-square rounded-lg flex items-center justify-center text-white font-bold text-xl transition-all border-2 ${
+                    className={`w-full py-1.5 px-3 rounded text-xs transition-all ${
                       flying && !autoSimulation 
-                        ? 'bg-purple-500/30 hover:bg-purple-500/50 border-purple-500 active:bg-purple-500/60' 
-                        : 'bg-purple-500/10 border-purple-500/30 cursor-not-allowed opacity-50'
+                        ? 'bg-white/10 hover:bg-white/20 text-purple-200' 
+                        : 'bg-white/5 text-purple-400 cursor-not-allowed opacity-50'
                     }`}
                   >
-                    ●
+                    📦 Fly to Package
                   </button>
                   <button 
-                    onClick={() => moveManually('right')}
+                    onClick={() => {
+                      if (flying) {
+                        moveToPosition(targetPosition);
+                        addLog('🎯 Flying to delivery target');
+                      }
+                    }}
                     disabled={!flying || autoSimulation}
-                    title="Move Right"
-                    className={`aspect-square rounded-lg flex items-center justify-center text-white font-bold text-xl transition-all ${
-                      flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
+                    className={`w-full py-1.5 px-3 rounded text-xs transition-all ${
+                      flying && !autoSimulation 
+                        ? 'bg-white/10 hover:bg-white/20 text-purple-200' 
+                        : 'bg-white/5 text-purple-400 cursor-not-allowed opacity-50'
                     }`}
                   >
-                    ►
+                    🎯 Fly to Target
                   </button>
-                  <div />
                   <button 
-                    onClick={() => moveManually('down')}
+                    onClick={() => {
+                      if (flying) {
+                        moveToPosition({ x: 10, y: 90 });
+                        addLog('🏠 Returning to base');
+                      }
+                    }}
                     disabled={!flying || autoSimulation}
-                    title="Move Backward"
-                    className={`aspect-square rounded-lg flex items-center justify-center text-white font-bold text-xl transition-all ${
-                      flying && !autoSimulation ? 'bg-white/10 hover:bg-white/20 active:bg-white/30' : 'bg-white/5 cursor-not-allowed opacity-50'
+                    className={`w-full py-1.5 px-3 rounded text-xs transition-all ${
+                      flying && !autoSimulation 
+                        ? 'bg-white/10 hover:bg-white/20 text-purple-200' 
+                        : 'bg-white/5 text-purple-400 cursor-not-allowed opacity-50'
                     }`}
                   >
-                    ▼
+                    🏠 Return to Base
                   </button>
-                  <div />
                 </div>
-              </div>
+              </DashboardCard>
 
-              {/* Altitude Controls */}
-              <div className="mt-4 sm:mt-6">
-                <div className="text-xs sm:text-sm text-purple-300 mb-2 sm:mb-3 font-semibold">Altitude Control</div>
-                <div className="flex gap-2 sm:gap-3 min-w-0">
-                  <button 
-                    onClick={() => changeAltitude('down')}
-                    disabled={!flying || autoSimulation || altitude <= 0.2}
-                    title="Decrease Altitude (-1m)"
-                    className={`flex-1 min-w-0 py-2 sm:py-3 px-1 sm:px-3 rounded-lg sm:rounded-xl font-bold text-xs sm:text-base transition-all flex flex-col items-center justify-center gap-1 ${
-                      flying && !autoSimulation && altitude > 0.2
-                        ? 'bg-gradient-to-b from-orange-500/80 to-red-500/80 text-white hover:from-orange-500 hover:to-red-500 active:scale-95 shadow-lg shadow-orange-500/30'
-                        : 'bg-white/5 text-gray-400 cursor-not-allowed opacity-50'
-                    }`}
-                  >
-                    <span className="text-lg sm:text-2xl">⬇</span>
-                    <span className="text-xs sm:text-sm hidden sm:block">Descend</span>
-                  </button>
-                  <div className="flex-1 min-w-0 bg-black/40 rounded-lg sm:rounded-xl p-2 sm:p-3 flex flex-col items-center justify-center border-2 border-blue-500/50">
-                    <div className="text-lg sm:text-2xl font-bold text-blue-400 whitespace-nowrap">{altitude.toFixed(1)}</div>
-                    <div className="text-xs text-purple-300">meters</div>
-                    <div className="text-xs text-gray-400 hidden sm:block whitespace-nowrap">
-                      Max: {getEnvironmentPhysics(isIndoor, indoorBounds).maxAltitude}m
-                    </div>
+              {/* Stats & Info */}
+              <div className="grid grid-cols-2 gap-2">
+                {/* Performance Stats */}
+                <div className="bg-gradient-to-br from-purple-500/20 to-pink-500/20 backdrop-blur-xl border border-purple-500/50 rounded-xl p-3 shadow-2xl">
+                  <h3 className="text-xs font-bold text-white mb-1">Shape Effects</h3>
+                  <div className="space-y-0.5 text-[10px] text-purple-200">
+                    <div>Std: Balanced</div>
+                    <div>Wide: Grasp++</div>
+                    <div>Prec: Acc++</div>
+                    <div>Cmp: Speed++</div>
                   </div>
-                  <button 
-                    onClick={() => changeAltitude('up')}
-                    disabled={!flying || autoSimulation || altitude >= getEnvironmentPhysics(isIndoor, indoorBounds).maxAltitude}
-                    title="Increase Altitude (+1m)"
-                    className={`flex-1 min-w-0 py-2 sm:py-3 px-1 sm:px-3 rounded-lg sm:rounded-xl font-bold text-xs sm:text-base transition-all flex flex-col items-center justify-center gap-1 ${
-                      flying && !autoSimulation && altitude < getEnvironmentPhysics(isIndoor, indoorBounds).maxAltitude
-                        ? 'bg-gradient-to-t from-blue-500/80 to-cyan-500/80 text-white hover:from-blue-500 hover:to-cyan-500 active:scale-95 shadow-lg shadow-blue-500/30'
-                        : 'bg-white/5 text-gray-400 cursor-not-allowed opacity-50'
-                    }`}
-                  >
-                    <span className="text-lg sm:text-2xl">⬆</span>
-                    <span className="text-xs sm:text-sm hidden sm:block">Climb</span>
-                  </button>
                 </div>
-                {/* Altitude presets */}
-                <div className="mt-2 sm:mt-3 grid grid-cols-4 gap-1 sm:gap-2">
-                  {[5, 10, 15, 20].map(alt => {
-                    const maxAlt = getEnvironmentPhysics(isIndoor, indoorBounds).maxAltitude;
-                    const canSet = alt <= maxAlt;
-                    return (
-                      <button
-                        key={alt}
-                        onClick={() => {
-                          if (flying && !autoSimulation && canSet) {
-                            setAltitude(alt);
-                            addLog(`📏 Set altitude to ${alt}m`);
-                          }
-                        }}
-                        disabled={!flying || autoSimulation || !canSet}
-                        title={canSet ? `Set to ${alt}m` : `Max: ${maxAlt}m`}
-                        className={`py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold transition-all whitespace-nowrap ${
-                          flying && !autoSimulation && canSet
-                            ? 'bg-blue-500/20 text-blue-300 hover:bg-blue-500/40 border border-blue-500/50'
-                            : 'bg-white/5 text-gray-500 cursor-not-allowed opacity-40'
-                        }`}
-                      >
-                        {alt}m
-                      </button>
-                    );
-                  })}
+
+                {/* Simulation Info */}
+                <div className="bg-gradient-to-br from-green-500/20 to-emerald-500/20 backdrop-blur-xl border border-green-500/50 rounded-xl p-3 shadow-2xl">
+                  <h3 className="text-xs font-bold text-white mb-1">Quick Start</h3>
+                  <p className="text-green-200 text-[10px] leading-tight">
+                    Manual: ARM → TAKE OFF<br/>
+                    Auto: Click START AUTO
+                  </p>
                 </div>
               </div>
-            </div>
-
-            {/* Mission Presets */}
-            <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-3 sm:p-6 shadow-2xl">
-              <h2 className="text-base sm:text-xl font-bold text-white mb-2 sm:mb-4 flex items-center gap-2">
-                <Settings className="text-purple-400" size={18} />
-                Quick Actions
-              </h2>
-              
-              <div className="space-y-1 sm:space-y-2">
-                <button 
-                  onClick={() => {
-                    setTargetPosition({ x: 90, y: 20 });
-                    addLog('🎯 Target updated to delivery zone');
-                  }}
-                  className="w-full py-2 px-4 rounded-lg text-sm transition-all bg-white/10 hover:bg-white/20 text-purple-200"
-                >
-                  🎯 Set Delivery Target
-                </button>
-                <button 
-                  onClick={() => {
-                    if (flying) {
-                      moveToPosition(packagePosition);
-                      addLog('🚁 Flying to package location');
-                    }
-                  }}
-                  disabled={!flying || autoSimulation}
-                  className={`w-full py-2 px-4 rounded-lg text-sm transition-all ${
-                    flying && !autoSimulation 
-                      ? 'bg-white/10 hover:bg-white/20 text-purple-200' 
-                      : 'bg-white/5 text-purple-400 cursor-not-allowed opacity-50'
-                  }`}
-                >
-                  📦 Fly to Package
-                </button>
-                <button 
-                  onClick={() => {
-                    if (flying) {
-                      moveToPosition(targetPosition);
-                      addLog('🎯 Flying to delivery target');
-                    }
-                  }}
-                  disabled={!flying || autoSimulation}
-                  className={`w-full py-2 px-4 rounded-lg text-sm transition-all ${
-                    flying && !autoSimulation 
-                      ? 'bg-white/10 hover:bg-white/20 text-purple-200' 
-                      : 'bg-white/5 text-purple-400 cursor-not-allowed opacity-50'
-                  }`}
-                >
-                  🎯 Fly to Target
-                </button>
-                <button 
-                  onClick={() => {
-                    if (flying) {
-                      moveToPosition({ x: 10, y: 90 });
-                      addLog('🏠 Returning to base');
-                    }
-                  }}
-                  disabled={!flying || autoSimulation}
-                  className={`w-full py-2 px-4 rounded-lg text-sm transition-all ${
-                    flying && !autoSimulation 
-                      ? 'bg-white/10 hover:bg-white/20 text-purple-200' 
-                      : 'bg-white/5 text-purple-400 cursor-not-allowed opacity-50'
-                  }`}
-                >
-                  🏠 Return to Base
-                </button>
-              </div>
-            </div>
-
-            {/* Performance Stats */}
-            <div className="bg-gradient-to-br from-purple-500/20 to-pink-500/20 backdrop-blur-xl border border-purple-500/50 rounded-2xl p-4 shadow-2xl">
-              <h3 className="text-sm font-bold text-white mb-2">Shape Mode Effects</h3>
-              <div className="space-y-1 text-xs text-purple-200">
-                <div>Standard: Balanced performance</div>
-                <div>Wide-Grasp: Better grasp, slower</div>
-                <div>Precision: High accuracy</div>
-                <div>Compact: Fast travel, less grasp</div>
-              </div>
-            </div>
-
-            {/* Simulation Info */}
-            <div className="bg-gradient-to-br from-green-500/20 to-emerald-500/20 backdrop-blur-xl border border-green-500/50 rounded-2xl p-4 shadow-2xl">
-              <h3 className="text-sm font-bold text-white mb-2">💡 Quick Start</h3>
-              <p className="text-green-200 text-xs leading-relaxed">
-                Manual: ARM → TAKE OFF → Use controls to fly<br/>
-                Auto: Click START AUTO SIMULATION for full demo
-              </p>
             </div>
           </div>
         </div>
-      </div>
-      </div>
+      ) : (
+        /* Real Drone Panel - Full Screen when tab selected */
+        <div className="w-full">
+          <RealDronePanel 
+            droneConnection={{
+              connectionState,
+              isConnected: droneConnected,
+              isSimulation: droneIsSimulation,
+              statusMessage: droneStatus,
+              errorMessage: droneError,
+              telemetry: droneTelemetry,
+              navState,
+              missionProgress,
+              connect: connectDrone,
+              disconnect: disconnectDrone,
+              enableSimulation: enableDroneSimulation,
+              arm: armDrone,
+              disarm: disarmDrone,
+              takeoff: droneTakeoff,
+              land: droneLand,
+              returnToLaunch,
+              goToPosition: droneGoTo,
+              setVelocity: droneSetVelocity,
+              controlGripper: droneGripper,
+              startDeliveryMission,
+              pauseMission,
+              resumeMission,
+              abortMission,
+              emergencyStop
+            }}
+            onLog={addLog}
+            isVisible={mainTab === 'realDrone'}
+          />
+        </div>
+      )}
     </div>
   );
 }

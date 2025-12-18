@@ -1,7 +1,7 @@
 export const MAP_SIZE = 100;
 export const OUTDOOR_BOUNDS = {
-  width: 50,  // meters represented by the grid along X
-  depth: 50   // meters represented by the grid along Z
+  width: 1000,  // meters represented by the grid along X (1km x 1km area)
+  depth: 1000   // meters represented by the grid along Z
 };
 
 export function clampMapPosition(position, margin = 5) {
