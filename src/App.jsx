@@ -35,6 +35,7 @@ import ParametersPanel from './components/ParametersPanel';
 import WaypointsPanel from './components/WaypointsPanel';
 import DashboardCard from './components/DashboardCard';
 import { pixelToGPS, getTerrainElevation, gpsToPixel } from './utils/gpsUtils';
+import { clampMapPosition } from './utils/coordinateUtils';
 import { useDroneConnection } from './hooks/useDroneConnection';
 import { PRESET_LOCATIONS, getCurrentLocation } from './utils/gpsUtils';
 import { INDOOR_BOUNDS, getEnvironmentPhysics, checkIndoorBounds, constrainToIndoorBounds, mapToSceneCoords, sceneToMapCoords, mapDistanceToMeters } from './utils/environmentUtils';
@@ -107,6 +108,7 @@ function App() {
   const [baseLocation, setBaseLocation] = useState(null);
   const [mapCenterOn, setMapCenterOn] = useState(null);
   const [waypoints, setWaypoints] = useState([]);
+  const [mapClickMode, setMapClickMode] = useState('waypoint'); // 'waypoint' | 'base' | 'pickup' | 'target'
 
   // Telemetry state
   const [velocity, setVelocity] = useState({ x: 0, y: 0 });
@@ -471,6 +473,8 @@ function App() {
     const stateRef = environment === 'indoor' ? indoorStateRef : outdoorStateRef;
     stateRef.current = {
       position: { ...dronePosition },
+      packagePosition: { ...packagePosition },
+      targetPosition: { ...targetPosition },
       altitude: altitude,
       velocity: { ...velocity },
       pitch: pitch,
@@ -493,6 +497,8 @@ function App() {
     // Only restore if state was previously saved
     if (state.parameters) {
       setDronePosition(state.position);
+      if (state.packagePosition) setPackagePosition(state.packagePosition);
+      if (state.targetPosition) setTargetPosition(state.targetPosition);
       setAltitude(state.altitude);
       setVelocity(state.velocity);
       setPitch(state.pitch);
@@ -1295,18 +1301,55 @@ function App() {
   };
 
   const handleMapClick = (latlng) => {
-    if (isIndoor) return; // No GPS waypoints in indoor mode
-    
+    if (isIndoor) {
+      addLog('🧭 Map clicks are disabled in indoor mode.');
+      return;
+    }
+
+    const clickedGPS = { lat: latlng.lat, lon: latlng.lng };
+    const coordLabel = `${latlng.lat.toFixed(6)}, ${latlng.lng.toFixed(6)}`;
+
+    // Setting base updates GPS reference and recenters
+    if (mapClickMode === 'base') {
+      setBaseLocation({ ...clickedGPS, name: 'Custom Base' });
+      setMapCenterOn('base');
+      setTimeout(() => setMapCenterOn(null), 150);
+
+      // Reset drone state to base when moving the base station
+      setDronePosition({ x: 10, y: 90 });
+      setAltitude(0);
+      setFlying(false);
+      setArmed(false);
+
+      addLog(`🏠 Base set to ${coordLabel}`);
+      return;
+    }
+
+    const pixelPos = clampMapPosition(gpsToPixel(clickedGPS, baseGPS));
+
+    if (mapClickMode === 'pickup') {
+      setPackagePosition(pixelPos);
+      addLog(`📦 Pickup set to ${coordLabel}`);
+      return;
+    }
+
+    if (mapClickMode === 'target') {
+      setTargetPosition(pixelPos);
+      addLog(`🎯 Delivery target set to ${coordLabel}`);
+      return;
+    }
+
+    // Default: add waypoint
     const newWaypoint = {
       id: Date.now(),
       lat: latlng.lat,
       lon: latlng.lng,
       label: `Waypoint ${waypoints.length + 1}`,
-      ...gpsToPixel({ lat: latlng.lat, lon: latlng.lng }, baseGPS)
+      ...pixelPos
     };
     
     setWaypoints(prev => [...prev, newWaypoint]);
-    addLog(`📍 Added waypoint at ${latlng.lat.toFixed(6)}, ${latlng.lng.toFixed(6)}`);
+    addLog(`📍 Added waypoint at ${coordLabel}`);
   };
 
   const handleRemoveWaypoint = (wpToRemove) => {
@@ -1543,35 +1586,6 @@ function App() {
     setVelocity({ x: 0, y: 0 });
   };
 
-  // Export telemetry data (for real-world testing)
-  const exportTelemetry = () => {
-    const telemetryData = {
-      timestamp: new Date().toISOString(),
-      position: { ...dronePosition, altitude },
-      gps: { ...gpsCoordinates, accuracy: gpsAccuracy, satellites: gpsSatellites },
-      orientation: { pitch, roll, yaw, heading },
-      velocity: { ground: groundSpeed, vertical: verticalSpeed },
-      power: { voltage, current, watts: powerConsumption, battery, cells: batteryCell },
-      motors: { rpm: motorRPM, temperatures: motorTemp },
-      environment: { wind: { speed: windSpeed, direction: windDirection }, temperature, pressure, humidity },
-      sensors: { acceleration, gyroscope, magnetometer },
-      flightController: { cpuLoad, loopTime, mode: flightMode, failsafe: failsafeStatus },
-      stats: { flightTime: totalFlightTime, maxAltitude: maxAltitudeReached, throttle },
-      shapeMode,
-      graspMode,
-      packageGrabbed
-    };
-    
-    const dataStr = JSON.stringify(telemetryData, null, 2);
-    const dataBlob = new Blob([dataStr], { type: 'application/json' });
-    const url = URL.createObjectURL(dataBlob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `drone-telemetry-${Date.now()}.json`;
-    link.click();
-    addLog('📥 Telemetry data exported');
-  };
-
   return (
     <div className="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 font-sans p-2 sm:p-4 overflow-x-hidden">
       {/* Header */}
@@ -1644,7 +1658,7 @@ function App() {
           
           {/* Simulation-specific controls - Second row, only show when on simulation tab */}
           {mainTab === 'simulation' && (
-          <div className="flex flex-wrap gap-3 items-center pt-2 border-t border-slate-600/30 justify-between sm:justify-start">
+            <div className="flex flex-wrap gap-3 items-center pt-2 border-t border-slate-600/30 justify-between sm:justify-start">
             {/* Primary Actions Group */}
             <div className="flex items-center gap-2 flex-shrink-0">
               <button
@@ -1789,368 +1803,42 @@ function App() {
             }
             headerAction={
               showMap && (
-                <div className="flex gap-1">
-      
-      return newPos;
-    });
-    
-    // Set velocity for speed calculation
-    const directions = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
-    const [dx, dy] = directions[direction];
-    setVelocity({ x: dx * moveSpeed, y: dy * moveSpeed });
-    
-    // Clear velocity after movement
-    setTimeout(() => setVelocity({ x: 0, y: 0 }), 200);
-  };
-
-  // Morph animation
-  useEffect(() => {
-    if (morphProgress > 0 && morphProgress < 100) {
-      const timer = setTimeout(() => setMorphProgress(prev => Math.min(prev + 4, 100)), 40);
-      return () => clearTimeout(timer);
-    }
-  }, [morphProgress]);
-
-  const handleShapeChange = (mode) => {
-    if (shapeMode === mode) return;
-    addLog(`🔄 Morphing to ${mode.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')} mode...`);
-    setShapeMode(mode);
-    setMorphProgress(1);
-  };
-
-  useEffect(() => {
-    handleShapeChangeRef.current = handleShapeChange;
-  }, [handleShapeChange]);
-
-  const toggleGrasp = () => {
-    if (!flying) {
-      addLog('⚠️ Must be flying to grasp objects');
-      return;
-    }
-    
-    const distToPackage = calculateDistance(dronePosition, packagePosition);
-    
-    if (!graspMode && distToPackage > 10) {
-      addLog('⚠️ Too far from package! Distance: ' + distToPackage.toFixed(1) + ' units');
-      return;
-    }
-    
-    if (!graspMode && packageGrabbed) {
-      addLog('⚠️ Package already grabbed!');
-      return;
-    }
-    
-    const newGraspState = !graspMode;
-    setGraspMode(newGraspState);
-    
-    if (newGraspState && distToPackage <= 10) {
-      setPackageGrabbed(true);
-      setDeliveryStatus('grasped');
-      addLog('📦 Package grasped successfully');
-    } else if (!newGraspState) {
-  setPackageGrabbed(false);
-  setDeliveryStatus('released');
-  addLog('📦 Package released');
-    }
-  };
-
-  const startSimulation = () => {
-    if (autoSimulation) return;
-    addLog('🎬 Starting automated delivery mission...');
-    addLog('📊 Initializing flight telemetry systems...');
-    setAutoSimulation(true);
-    setSimulationStep(0);
-    setDeliveryStatus('ready');
-    setPackageGrabbed(false);
-    setDronePosition({ x: 10, y: 90 });
-    setBattery(100);
-    setTotalFlightTime(0);
-    setMaxAltitudeReached(0);
-  };
-
-  const stopSimulation = () => {
-    addLog('⏸️ Simulation stopped');
-    addLog(`📊 Total flight time: ${totalFlightTime.toFixed(1)}s | Max altitude: ${maxAltitudeReached.toFixed(1)}m`);
-    
-    // Clean up any active intervals
-    if (altitudeIntervalRef.current) {
-      clearInterval(altitudeIntervalRef.current);
-      altitudeIntervalRef.current = null;
-    }
-    if (moveToPositionRef.current) {
-      clearInterval(moveToPositionRef.current);
-      moveToPositionRef.current = null;
-    }
-    
-    setAutoSimulation(false);
-    setSimulationStep(0);
-    setFlying(false);
-    setArmed(false);
-    setGraspMode(false);
-    setPackageGrabbed(false);
-    setVelocity({ x: 0, y: 0 });
-  };
-
-  // Export telemetry data (for real-world testing)
-  const exportTelemetry = () => {
-    const telemetryData = {
-      timestamp: new Date().toISOString(),
-      position: { ...dronePosition, altitude },
-      gps: { ...gpsCoordinates, accuracy: gpsAccuracy, satellites: gpsSatellites },
-      orientation: { pitch, roll, yaw, heading },
-      velocity: { ground: groundSpeed, vertical: verticalSpeed },
-      power: { voltage, current, watts: powerConsumption, battery, cells: batteryCell },
-      motors: { rpm: motorRPM, temperatures: motorTemp },
-      environment: { wind: { speed: windSpeed, direction: windDirection }, temperature, pressure, humidity },
-      sensors: { acceleration, gyroscope, magnetometer },
-      flightController: { cpuLoad, loopTime, mode: flightMode, failsafe: failsafeStatus },
-      stats: { flightTime: totalFlightTime, maxAltitude: maxAltitudeReached, throttle },
-      shapeMode,
-      graspMode,
-      packageGrabbed
-    };
-    
-    const dataStr = JSON.stringify(telemetryData, null, 2);
-    const dataBlob = new Blob([dataStr], { type: 'application/json' });
-    const url = URL.createObjectURL(dataBlob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `drone-telemetry-${Date.now()}.json`;
-    link.click();
-    addLog('📥 Telemetry data exported');
-  };
-
-  return (
-    <div className="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 font-sans p-2 sm:p-4 overflow-x-hidden">
-      {/* Header */}
-      <div className="w-full mb-2 sm:mb-4">
-        <div className="bg-black/40 backdrop-blur-xl border border-purple-500/30 rounded-xl sm:rounded-2xl p-2 sm:p-4 shadow-2xl shadow-purple-500/20">
-          {/* Top Row - Logo and Tabs */}
-          <div className="flex items-center justify-between gap-2 mb-2 sm:mb-3">
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-shrink-0">
-              <div className="w-8 h-8 sm:w-10 sm:h-10 bg-gradient-to-br from-purple-500 to-pink-500 rounded-lg flex items-center justify-center flex-shrink-0">
-                <Radio className="text-white" size={16} />
-              </div>
-              <div className="min-w-0 hidden sm:block">
-                <h1 className="text-base sm:text-xl font-bold text-white tracking-tight truncate">ShapeShifter Drone</h1>
-                <p className="text-purple-300 text-xs hidden md:block">Flight Control System v3.0</p>
-              </div>
-            </div>
-            
-            {/* Main Tab Switcher - Always visible, centered */}
-            <div className="flex items-center gap-1 p-1 bg-black/40 rounded-xl border border-slate-600/50 flex-shrink-0">
-              <button
-                onClick={() => setMainTab('simulation')}
-                className={`px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 sm:gap-1.5 transition-all duration-300 ${
-                  mainTab === 'simulation'
-                    ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-lg shadow-purple-500/30'
-                    : 'text-gray-400 hover:text-white hover:bg-white/5'
-                }`}
-              >
-                <PlayCircle size={14} />
-                <span className="hidden xs:inline">Simulation</span>
-              </button>
-              <button
-                onClick={() => setMainTab('realDrone')}
-                className={`px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 sm:gap-1.5 transition-all duration-300 ${
-                  mainTab === 'realDrone'
-                    ? 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-white shadow-lg shadow-emerald-500/30'
-                    : 'text-gray-400 hover:text-white hover:bg-white/5'
-                }`}
-              >
-                <Plane size={14} />
-                <span className="hidden xs:inline">Real Drone</span>
-                {droneConnected && (
-                  <span className="w-2 h-2 bg-green-400 rounded-full animate-pulse" />
-                )}
-              </button>
-            </div>
-            
-            {/* Status Indicators - Right side */}
-            <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0">
-              <div className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs ${
-                signalStrength > 80 ? 'bg-green-500/20 border-green-500/50 text-green-400' : 
-                signalStrength > 50 ? 'bg-yellow-500/20 border-yellow-500/50 text-yellow-400' : 
-                'bg-red-500/20 border-red-500/50 text-red-400'
-              }`}>
-                <Wifi size={12} />
-                <span className="font-semibold hidden sm:inline">{signalStrength.toFixed(0)}%</span>
-              </div>
-              <div className={`flex items-center gap-1 px-2 py-1 rounded-full border text-xs ${
-                battery > 50 ? 'bg-blue-500/20 border-blue-500/50 text-blue-400' : 
-                battery > 20 ? 'bg-yellow-500/20 border-yellow-500/50 text-yellow-400' : 
-                'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
-              }`}>
-                <Battery size={12} />
-                <span className="font-semibold">{battery.toFixed(0)}%</span>
-              </div>
-              <div className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-full bg-purple-500/20 border border-purple-500/50">
-                <span className="text-purple-400 text-xs font-semibold">{flightMode}</span>
-              </div>
-            </div>
-          </div>
-          
-          {/* Simulation-specific controls - Second row, only show when on simulation tab */}
-          {mainTab === 'simulation' && (
-          <div className="flex flex-wrap gap-3 items-center pt-2 border-t border-slate-600/30 justify-between sm:justify-start">
-            {/* Primary Actions Group */}
-            <div className="flex items-center gap-2 flex-shrink-0">
-              <button
-                onClick={autoSimulation ? stopSimulation : startSimulation}
-                className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-1 sm:gap-2 transition-all duration-300 flex-shrink-0 ${
-                  autoSimulation
-                    ? 'bg-gradient-to-r from-red-500 to-orange-500 text-white shadow-lg shadow-red-500/50'
-                    : 'bg-gradient-to-r from-green-500 to-emerald-500 text-white shadow-lg shadow-green-500/50'
-                }`}
-              >
-                {autoSimulation ? <PauseCircle size={14} /> : <PlayCircle size={14} />}
-                <span>{autoSimulation ? 'STOP' : 'START'}</span>
-              </button>
-              
-              <button
-                onClick={exportTelemetry}
-                disabled={!flying && totalFlightTime === 0}
-                className={`px-2 sm:px-3 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1 transition-all duration-300 ${
-                  flying || totalFlightTime > 0
-                    ? 'bg-blue-500/20 text-blue-400 border border-blue-500/50 hover:bg-blue-500/30'
-                    : 'bg-gray-500/20 text-gray-500 border border-gray-500/30 cursor-not-allowed'
-                }`}
-              >
-                📥 <span className="hidden md:inline">Export</span>
-              </button>
-            </div>
-            
-            {/* Divider - Hidden on mobile */}
-            <div className="w-px h-6 bg-slate-600/50 hidden sm:block" />
-            
-            {/* View Controls Group */}
-            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-shrink-0">
-              <button
-                onClick={() => setShowMap(!showMap)}
-                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
-                  showMap ? 'bg-blue-500/30 text-blue-400 border border-blue-500/50' : 'bg-white/10 text-purple-300 hover:bg-white/20'
-                }`}
-              >
-                <MapIcon size={12} />
-                <span className="hidden sm:inline">Map</span>
-              </button>
-              <button
-                onClick={handleView3DToggle}
-                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
-                  view3D ? 'bg-purple-500/30 text-purple-400 border border-purple-500/50' : 'bg-white/10 text-purple-300 hover:bg-white/20'
-                }`}
-              >
-                <Camera size={12} />
-                <span className="hidden sm:inline">3D</span>
-              </button>
-            </div>
-            
-            {/* Divider - Hidden on mobile */}
-            <div className="w-px h-6 bg-slate-600/50 hidden sm:block" />
-            
-            {/* Environment & Location Controls - Scrollable on mobile */}
-            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar flex-1 sm:flex-none justify-end min-w-0">
-              <button
-                onClick={handleEnvironmentToggle}
-                title={isIndoor ? 'Switch to Outdoor' : 'Switch to Indoor'}
-                className={`px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all relative whitespace-nowrap ${
-                  isIndoor 
-                    ? 'bg-yellow-500/80 text-black hover:bg-yellow-500' 
-                    : 'bg-indigo-500/80 text-white hover:bg-indigo-500'
-                }`}
-              >
-                {isIndoor ? <Building2 size={12} /> : <Globe size={12} />}
-                <span className="hidden sm:inline">{isIndoor ? 'Indoor' : 'Outdoor'}</span>
-              </button>
-
-              {isIndoor && (
-                <select
-                  value={Object.keys(INDOOR_BOUNDS).find(k => INDOOR_BOUNDS[k] === indoorBounds) || 'medium'}
-                  onChange={(e) => handleIndoorBoundsChange(e.target.value)}
-                  className="px-2 py-1.5 rounded-lg bg-black/40 text-purple-300 border border-purple-500/50 text-xs font-semibold cursor-pointer hover:bg-black/60 transition-all capitalize"
-                >
-                  {Object.keys(INDOOR_BOUNDS).map(key => (
-                    <option key={key} value={key} className="capitalize">{key}</option>
-                  ))}
-                </select>
-              )}
-              
-              <button
-                onClick={handleGetCurrentLocation}
-                className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all whitespace-nowrap ${
-                  useCurrentLocation 
-                    ? 'bg-green-500/80 text-white' 
-                    : 'bg-white/10 text-purple-300 hover:bg-white/20'
-                }`}
-              >
-                <Crosshair size={12} />
-                <span className="hidden md:inline">{useCurrentLocation ? 'GPS Active' : 'Get GPS'}</span>
-              </button>
-              
-              <select
-                value={baseLocation ? (Object.keys(PRESET_LOCATIONS).find(key => PRESET_LOCATIONS[key].lat === baseLocation.lat) || 'custom') : 'custom'}
-                onChange={(e) => {
-                  const location = PRESET_LOCATIONS[e.target.value];
-                  if (location) {
-                    setBaseLocation(location);
-                    addLog(`📍 Location changed to ${location.name}`);
-                  }
-                }}
-                className="px-2 py-1.5 rounded-lg bg-black/40 text-purple-300 border border-purple-500/50 text-xs font-semibold cursor-pointer hover:bg-black/60 transition-all hidden md:block max-w-[100px]"
-              >
-                {Object.entries(PRESET_LOCATIONS).map(([key, loc]) => (
-                  <option key={key} value={key}>{loc.name}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-          )}
-        </div>
-      </div>
-
-      {/* Main Content - Conditional based on mainTab */}
-      {mainTab === 'simulation' ? (
-        <div className="simulation-content space-y-3 sm:space-y-4">
-        {/* Main Simulation View */}
-        <div className="w-full">
-          <div className="grid grid-cols-1 lg:grid-cols-4 gap-2 sm:gap-4">
-          {/* Primary View - 3/4 width on large screens */}
-          <DashboardCard
-            className="lg:col-span-3 p-3 sm:p-4 flex flex-col"
-            title={
-              showMap ? (
-                <span className="flex items-center gap-2">
-                  <Globe className="text-blue-400" size={16} />
-                  <span>Map View</span>
-                </span>
-              ) : view3D ? (
-                <span className="flex items-center gap-2">
-                  <Camera className="text-purple-400" size={16} />
-                  <span>3D View</span>
-                </span>
-              ) : (
-                <span className="flex items-center gap-2">
-                  <Camera className="text-blue-400" size={16} />
-                  <span>Grid View</span>
-                </span>
-              )
-            }
-            headerAction={
-              showMap && (
-                <div className="flex gap-1">
-                  {['satellite', 'street', 'terrain'].map((type) => (
-                    <button
-                      key={type}
-                      onClick={() => setMapType(type)}
-                      className={`px-2 py-1 rounded text-xs font-semibold transition-all ${
-                        mapType === type
-                          ? 'bg-purple-500 text-white'
-                          : 'bg-white/10 text-purple-300 hover:bg-white/20'
-                      }`}
-                    >
-                      {type.charAt(0).toUpperCase() + type.slice(1)}
-                    </button>
-                  ))}
+                <div className="flex flex-col gap-1 items-end">
+                  <div className="flex gap-1">
+                    {['satellite', 'street', 'terrain'].map((type) => (
+                      <button
+                        key={type}
+                        onClick={() => setMapType(type)}
+                        className={`px-2 py-1 rounded text-xs font-semibold transition-all ${
+                          mapType === type
+                            ? 'bg-purple-500 text-white'
+                            : 'bg-white/10 text-purple-300 hover:bg-white/20'
+                        }`}
+                      >
+                        {type.charAt(0).toUpperCase() + type.slice(1)}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex gap-1">
+                    {[
+                      { id: 'waypoint', label: 'Waypoint' },
+                      { id: 'pickup', label: 'Pickup' },
+                      { id: 'target', label: 'Target' },
+                      { id: 'base', label: 'Base' }
+                    ].map((mode) => (
+                      <button
+                        key={mode.id}
+                        onClick={() => setMapClickMode(mode.id)}
+                        className={`px-2 py-1 rounded text-[11px] font-semibold transition-all border ${
+                          mapClickMode === mode.id
+                            ? 'bg-green-500/80 text-black border-green-400'
+                            : 'bg-white/10 text-purple-200 border-white/20 hover:bg-white/20'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )
             }
@@ -2159,6 +1847,10 @@ function App() {
             <div className="w-full h-64 sm:h-80 md:h-96 lg:h-[450px] bg-gradient-to-br from-slate-800 to-slate-900 rounded-lg flex items-center justify-center relative overflow-hidden border border-purple-500/30">
               {showMap ? (
                 baseLocation ? (
+                  <>
+                    <div className="absolute top-2 left-2 z-10 bg-black/60 text-white text-xs px-3 py-1 rounded-full border border-purple-500/40 pointer-events-none">
+                      Click mode: {mapClickMode === 'base' ? 'Set Base' : mapClickMode === 'pickup' ? 'Set Pickup' : mapClickMode === 'target' ? 'Set Target' : 'Add Waypoint'}
+                    </div>
                   <MapView
                     dronePosition={droneGPS}
                     basePosition={baseGPS}
@@ -2172,213 +1864,128 @@ function App() {
                     onMapClick={handleMapClick}
                     waypoints={waypoints}
                   />
+                  </>
                 ) : (
                   <div className="text-purple-300 text-center p-4">
                     <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-purple-400 mx-auto mb-4"></div>
                     <div className="text-sm">Loading map location...</div>
                   </div>
                 )
-              ) : (
-                view3D ? (
-                  <div className="w-full h-full">
-                    <Scene3D
-                      dronePosition={{ x: dronePosition.x, y: dronePosition.y }}
-                      altitude={altitude}
-                      pitch={pitch}
-                      roll={roll}
-                      yaw={yaw}
-                      flying={flying}
-                      armed={armed}
-                      throttle={throttle}
-                      shapeMode={shapeMode}
-                      graspMode={graspMode}
-                      isIndoor={isIndoor}
-                      indoorBounds={indoorBounds}
-                      packageGrabbed={packageGrabbed}
-                    />
-                  </div>
-                ) : ( <>
-              {/* Grid overlay */}
-              <div className="absolute inset-0 opacity-20">
-                {[...Array(10)].map((_, i) => (
-                  <div key={`h${i}`} className="absolute w-full border-t border-purple-500" style={{ top: `${i * 10}%` }} />
-                ))}
-                {[...Array(10)].map((_, i) => (
-                  <div key={`v${i}`} className="absolute h-full border-l border-purple-500" style={{ left: `${i * 10}%` }} />
-                ))}
-              </div>
-
-              {/* Base station */}
-              <div 
-                className="absolute w-10 h-10 bg-purple-500/30 border-2 border-purple-400 rounded-lg flex items-center justify-center"
-                style={{ 
-                  left: '10%', 
-                  top: '90%',
-                  transform: 'translate(-50%, -50%)'
-                }}
-              >
-                <div className="w-2 h-2 bg-purple-400 rounded-full animate-pulse" />
-              </div>
-
-              {/* Package pickup location */}
-              <div 
-                className="absolute w-8 h-8 bg-blue-500/50 border-2 border-blue-400 rounded flex items-center justify-center transition-all duration-500"
-                style={{ 
-                  left: `${packagePosition.x}%`, 
-                  top: `${packagePosition.y}%`,
-                  transform: 'translate(-50%, -50%)',
-                  opacity: packageGrabbed ? 0.3 : 1
-                }}
-              >
-                <Package size={16} className="text-blue-300" />
-              </div>
-
-              {/* Delivery target location */}
-              <div 
-                className="absolute w-12 h-12 border-2 border-dashed border-green-400 rounded-full flex items-center justify-center"
-                style={{ 
-                  left: `${targetPosition.x}%`, 
-                  top: `${targetPosition.y}%`,
-                  transform: 'translate(-50%, -50%)'
-                }}
-              >
-                <div className="w-4 h-4 bg-green-400 rounded-full animate-pulse" />
-              </div>
-
-              {/* Drone visualization */}
-              <div 
-                className="absolute transition-all duration-200 ease-out"
-                style={{ 
-                  left: `${dronePosition.x}%`, 
-                  top: `${dronePosition.y}%`,
-                  transform: `translate(-50%, -50%) ${altitude > 0 ? `scale(${1 + altitude * 0.002})` : 'scale(1)'}`
-                }}
-              >
-                {/* Central body */}
-                <div className={`w-16 h-16 border-4 rounded-full flex items-center justify-center transition-all duration-500 ${
-                  armed ? 'border-green-400 shadow-lg shadow-green-400/50' : 'border-purple-400'
-                }`}>
-                  <Radio size={24} className={flying ? 'text-green-400' : 'text-purple-400'} />
-                </div>
-                
-                {/* Morphing arms with rotors - showing current shape mode */}
-                {(() => {
-                  // Define arm positions based on shape mode
-                  const armConfigs = {
-                    standard: [
-                      { angle: 45, distance: 30 },   // Front-right
-                      { angle: 135, distance: 30 },  // Back-right
-                      { angle: 225, distance: 30 },  // Back-left
-                      { angle: 315, distance: 30 }   // Front-left
-                    ],
-                    compact: [
-                      { angle: 45, distance: 22 },   // Closer X pattern
-                      { angle: 135, distance: 22 },
-                      { angle: 225, distance: 22 },
-                      { angle: 315, distance: 22 }
-                    ],
-                    'wide-grasp': [
-                      { angle: 0, distance: 35 },    // Wider spread
-                      { angle: 90, distance: 35 },
-                      { angle: 180, distance: 35 },
-                      { angle: 270, distance: 35 }
-                    ]
-                  };
-                  
-                  const currentConfig = armConfigs[shapeMode] || armConfigs.standard;
-                  
-                  return currentConfig.map((config, idx) => (
-                    <div key={idx}>
-                      {/* Morphing arm */}
-                      <div
-                        className={`absolute w-1 transition-all duration-500 ${
-                          graspMode ? 'bg-orange-400' : 'bg-purple-400/60'
-                        }`}
-                        style={{
-                          top: '50%',
-                          left: '50%',
-                          height: `${config.distance - 6}px`,
-                          transformOrigin: 'top center',
-                          transform: `translate(-50%, -50%) rotate(${config.angle}deg) translateY(-${config.distance/2}px)`
-                        }}
-                      />
-                      {/* Rotor with realistic rotation */}
-                      <div
-                        className={`absolute w-6 h-6 rounded-full transition-all duration-500 ${
-                          flying ? 'bg-green-400 shadow-lg shadow-green-400/50' : 'bg-purple-400'
-                        }`}
-                        style={{
-                          top: '50%',
-                          left: '50%',
-                          transform: `translate(-50%, -50%) rotate(${config.angle}deg) translateY(-${config.distance}px) rotate(${flying ? rotorRotation + idx * 90 : 0}deg)`,
-                          transition: flying ? 'transform 0.05s linear' : 'all 0.5s'
-                        }}
-                      />
-                    </div>
-                  ));
-                })()}
-
-                {/* Altitude shadow indicator */}
-                {altitude > 0 && (
-                  <div 
-                    className="absolute w-16 h-16 bg-black rounded-full blur-xl transition-all duration-200"
-                    style={{
-                      top: '50%',
-                      left: '50%',
-                      transform: `translate(-50%, -50%)`,
-                      opacity: Math.min(0.3, altitude / 100),
-                      scale: 1 + altitude * 0.01
-                    }}
+              ) : view3D ? (
+                <div className="w-full h-full">
+                  <Scene3D
+                    dronePosition={{ x: dronePosition.x, y: dronePosition.y }}
+                    altitude={altitude}
+                    pitch={pitch}
+                    roll={roll}
+                    yaw={yaw}
+                    flying={flying}
+                    armed={armed}
+                    throttle={throttle}
+                    shapeMode={shapeMode}
+                    graspMode={graspMode}
+                    isIndoor={isIndoor}
+                    indoorBounds={indoorBounds}
+                    packageGrabbed={packageGrabbed}
                   />
-                )}
-
-                {/* Package attached indicator */}
-                {packageGrabbed && (
-                  <div className="absolute -bottom-8 left-1/2 transform -translate-x-1/2">
-                    <Package size={20} className="text-yellow-400 animate-bounce" />
-                  </div>
-                )}
-              </div>
-
-              {/* Status overlay */}
-              <div className="absolute top-4 left-4 right-4 flex justify-between items-center">
-                <div className="bg-black/60 px-3 py-1 rounded-full text-green-400 text-sm font-semibold">
-                  {flying ? '● FLYING' : '○ STANDBY'}
                 </div>
-                <div className="flex gap-2">
-                  <div className={`bg-black/60 px-3 py-1 rounded-full text-sm font-semibold ${
-                    shapeMode === 'standard' ? 'text-blue-400' : 
-                    shapeMode === 'compact' ? 'text-purple-400' : 'text-yellow-400'
-                  }`}>
-                    {shapeMode.toUpperCase()}
+              ) : (
+                <div className="relative w-full h-full overflow-hidden">
+                  {/* Grid overlay */}
+                  <div className="absolute inset-0 opacity-20">
+                    {[...Array(10)].map((_, i) => (
+                      <div key={`h${i}`} className="absolute w-full border-t border-purple-500" style={{ top: `${i * 10}%` }} />
+                    ))}
+                    {[...Array(10)].map((_, i) => (
+                      <div key={`v${i}`} className="absolute h-full border-l border-purple-500" style={{ left: `${i * 10}%` }} />
+                    ))}
                   </div>
-                  {graspMode && (
-                    <div className="bg-black/60 px-3 py-1 rounded-full text-orange-400 text-sm font-semibold animate-pulse">
-                      🤏 GRASPING
+
+                  {/* Base station */}
+                  <div 
+                    className="absolute w-10 h-10 bg-purple-500/30 border-2 border-purple-400 rounded-lg flex items-center justify-center"
+                    style={{ 
+                      left: '10%', 
+                      top: '90%',
+                      transform: 'translate(-50%, -50%)'
+                    }}
+                  >
+                    <div className="w-2 h-2 bg-purple-400 rounded-full animate-pulse" />
+                  </div>
+
+                  {/* Package pickup location */}
+                  <div 
+                    className="absolute w-8 h-8 bg-blue-500/50 border-2 border-blue-400 rounded flex items-center justify-center transition-all duration-500"
+                    style={{ 
+                      left: `${packagePosition.x}%`, 
+                      top: `${packagePosition.y}%`,
+                      transform: 'translate(-50%, -50%)',
+                      opacity: packageGrabbed ? 0.3 : 1
+                    }}
+                  >
+                    <Package size={16} className="text-blue-300" />
+                  </div>
+
+                  {/* Delivery target location */}
+                  <div 
+                    className="absolute w-12 h-12 border-2 border-dashed border-green-400 rounded-full flex items-center justify-center"
+                    style={{ 
+                      left: `${targetPosition.x}%`, 
+                      top: `${targetPosition.y}%`,
+                      transform: 'translate(-50%, -50%)'
+                    }}
+                  >
+                    <div className="w-4 h-4 bg-green-400 rounded-full animate-pulse" />
+                  </div>
+
+                  {/* Drone visualization */}
+                  <div 
+                    className="absolute w-10 h-10 bg-yellow-400/70 border-2 border-yellow-200 rounded-full flex items-center justify-center shadow-lg"
+                    style={{ 
+                      left: `${dronePosition.x}%`, 
+                      top: `${dronePosition.y}%`,
+                      transform: 'translate(-50%, -50%)'
+                    }}
+                  >
+                    <div className="w-2 h-2 bg-yellow-900 rounded-full" />
+                  </div>
+
+                  {/* Status badge */}
+                  <div className="absolute top-4 right-4 bg-black/60 px-3 py-2 rounded-lg text-white text-xs space-y-1 shadow-lg">
+                    <div className="font-semibold">{flying ? '● FLYING' : '○ STANDBY'}</div>
+                    <div className="flex gap-2 items-center">
+                      <div className={`px-2 py-1 rounded-full text-[11px] font-semibold ${
+                        shapeMode === 'standard' ? 'bg-blue-500/30 text-blue-100' : 
+                        shapeMode === 'compact' ? 'bg-purple-500/30 text-purple-100' : 'bg-yellow-500/30 text-yellow-900'
+                      }`}>
+                        {shapeMode.toUpperCase()}
+                      </div>
+                      {graspMode && (
+                        <div className="px-2 py-1 rounded-full bg-orange-500/40 text-orange-100 font-semibold">
+                          🤏 GRASPING
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Legend & Info */}
-              <div className="absolute bottom-4 left-4 bg-black/60 p-3 rounded-lg text-xs space-y-2">
-                <div className="flex items-center gap-2 text-blue-300">
-                  <Package size={12} /> Pickup Point
-                </div>
-                <div className="flex items-center gap-2 text-green-300">
-                  <div className="w-3 h-3 bg-green-400 rounded-full" /> Delivery Target
-                </div>
-                <div className="border-t border-white/20 pt-2 text-purple-300">
-                  Alt: {altitude.toFixed(1)}m
-                </div>
-                {packageGrabbed && (
-                  <div className="text-yellow-400 font-semibold">
-                    📦 Package Secured
                   </div>
-                )}
-              </div>
-              </>
-                )
+
+                  {/* Legend & Info */}
+                  <div className="absolute bottom-4 left-4 bg-black/60 p-3 rounded-lg text-xs space-y-2">
+                    <div className="flex items-center gap-2 text-blue-300">
+                      <Package size={12} /> Pickup Point
+                    </div>
+                    <div className="flex items-center gap-2 text-green-300">
+                      <div className="w-3 h-3 bg-green-400 rounded-full" /> Delivery Target
+                    </div>
+                    <div className="border-t border-white/20 pt-2 text-purple-300">
+                      Alt: {altitude.toFixed(1)}m
+                    </div>
+                    {packageGrabbed && (
+                      <div className="text-yellow-400 font-semibold">
+                        📦 Package Secured
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
 
